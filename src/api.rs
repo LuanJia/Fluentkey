@@ -34,10 +34,31 @@ fn complete(config: &Config, key: &str, input: &str, prompt: &str) -> Result<Str
         .connect_timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
-    let response = client.post(config.endpoint()?).bearer_auth(key.trim())
-        .json(&json!({ "model": config.model.trim(), "stream": false,
-            "messages": [{"role": "system", "content": prompt}, {"role": "user", "content": input}] }))
-        .send().map_err(|e| if e.is_timeout() { anyhow::anyhow!("请求超时，请重试") } else { anyhow::anyhow!("无法连接 API，请检查地址和网络") })?;
+    let endpoint = config.endpoint()?;
+    let mut body = json!({ "model": config.model.trim(), "stream": false,
+        "messages": [{"role": "system", "content": prompt}, {"role": "user", "content": input}] });
+    // DeepSeek Chat Completions uses thinking.type, not Responses' reasoning.effort.
+    if config
+        .model
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("deepseek")
+        || reqwest::Url::parse(&endpoint)?.host_str() == Some("api.deepseek.com")
+    {
+        body["thinking"] = json!({"type": "disabled"});
+    }
+    let response = client
+        .post(endpoint)
+        .bearer_auth(key.trim())
+        .json(&body)
+        .send()
+        .map_err(|e| {
+            if e.is_timeout() {
+                anyhow::anyhow!("请求超时，请重试")
+            } else {
+                anyhow::anyhow!("无法连接 API，请检查地址和网络")
+            }
+        })?;
     if !response.status().is_success() {
         // Never display server bodies: they can echo credentials or user text.
         bail!(
@@ -119,8 +140,9 @@ mod tests {
                                     "测试原文"
                                 }
                             );
-                            assert_eq!(body["model"], "fixture-model");
+                            assert_eq!(body["model"], "deepseek-fixture");
                             assert_eq!(body["stream"], false);
+                            assert_eq!(body["thinking"]["type"], "disabled");
                             break;
                         }
                     }
@@ -135,7 +157,7 @@ mod tests {
         });
         let c = Config {
             base_url: format!("http://{address}/v1"),
-            model: "fixture-model".into(),
+            model: "deepseek-fixture".into(),
             ..Default::default()
         };
         assert_eq!(
