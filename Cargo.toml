@@ -22,3 +22,7 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Securit
 opt-level = "s"
 lto = true
 strip = true
+
+[dependencies.windows]
+version = "0.58"
+features = ["Win32_Media_Speech", "Win32_System_Com"]

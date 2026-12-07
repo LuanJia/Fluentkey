@@ -12,7 +12,7 @@ use windows_sys::Win32::{
     Graphics::{Dwm::DwmSetWindowAttribute, Gdi::*},
     System::LibraryLoader::GetModuleHandleW,
     UI::{
-        Controls::SetWindowTheme,
+        Controls::{SetWindowTheme, ShowScrollBar, EM_GETLINECOUNT, EM_GETRECT},
         HiDpi::{GetDpiForSystem, GetDpiForWindow},
         WindowsAndMessaging::*,
     },
@@ -20,6 +20,9 @@ use windows_sys::Win32::{
 
 const COPY: usize = 1001;
 const CLOSE: usize = 1002;
+const SPEAK: usize = 1004;
+const UPDATE_SCROLLBAR: u32 = WM_APP + 31;
+const OUTSIDE_CLICK: u32 = WM_APP + 32;
 static ACTIVE_WINDOW: AtomicIsize = AtomicIsize::new(0);
 static AUTO_CLOSE: AtomicBool = AtomicBool::new(true);
 fn wide(text: &str) -> Vec<u16> {
@@ -50,10 +53,7 @@ pub fn mouse_down(point: POINT) {
         return;
     }
     unsafe {
-        let mut rect = zeroed();
-        if GetWindowRect(window, &mut rect) != 0 && !inside(&rect, point) {
-            PostMessageW(window, WM_CLOSE, 0, 0);
-        }
+        PostMessageW(window, OUTSIDE_CLICK, point.x as usize, point.y as isize);
     }
 }
 
@@ -66,6 +66,9 @@ struct State {
     body: HWND,
     copy: HWND,
     close: HWND,
+    speak: HWND,
+    source: String,
+    speech: Option<crate::speech::Speech>,
     footer: HWND,
     font: HFONT,
     scale: f32,
@@ -81,6 +84,9 @@ impl State {
             body: null_mut(),
             copy: null_mut(),
             close: null_mut(),
+            speak: null_mut(),
+            source: String::new(),
+            speech: None,
             footer: null_mut(),
             font: null_mut(),
             scale: 1.0,
@@ -114,6 +120,7 @@ impl State {
                 self.body,
                 self.copy,
                 self.close,
+                self.speak,
                 self.footer,
             ] {
                 if !child.is_null() {
@@ -124,6 +131,27 @@ impl State {
                 DeleteObject(self.font);
             }
             self.font = font;
+        }
+    }
+    unsafe fn update_scrollbar(&self) {
+        // Measure wrapping at the full available width, so a previously visible
+        // scrollbar cannot make itself necessary by narrowing the text area.
+        ShowScrollBar(self.body, SB_VERT, 0);
+        let mut rect: RECT = zeroed();
+        SendMessageW(self.body, EM_GETRECT, 0, &mut rect as *mut _ as isize);
+        let dc = GetDC(self.body);
+        if dc.is_null() {
+            return;
+        }
+        let old = SelectObject(dc, self.font);
+        let mut metrics: TEXTMETRICW = zeroed();
+        let measured = GetTextMetricsW(dc, &mut metrics);
+        SelectObject(dc, old);
+        ReleaseDC(self.body, dc);
+        if measured != 0 {
+            let lines = SendMessageW(self.body, EM_GETLINECOUNT, 0, 0) as i64;
+            let overflow = lines * i64::from(metrics.tmHeight) > i64::from(rect.bottom - rect.top);
+            ShowScrollBar(self.body, SB_VERT, i32::from(overflow));
         }
     }
     unsafe fn layout(&self, window: HWND) {
@@ -147,8 +175,17 @@ impl State {
             (h - self.px(body_top + 62)).max(self.px(40)),
             1,
         );
+        PostMessageW(window, UPDATE_SCROLLBAR, 0, 0);
         let bottom = h - self.px(46);
-        MoveWindow(self.footer, p, bottom, self.px(210), self.px(30), 1);
+        MoveWindow(
+            self.speak,
+            w - p - self.px(310),
+            bottom,
+            self.px(96),
+            self.px(30),
+            1,
+        );
+        MoveWindow(self.footer, p, bottom, self.px(130), self.px(30), 1);
         MoveWindow(
             self.copy,
             w - p - self.px(204),
@@ -240,6 +277,21 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
     if message == WM_COMMAND && w >> 16 != 0 {
         return 0;
     }
+    if message == OUTSIDE_CLICK {
+        let point = POINT {
+            x: w as i32,
+            y: l as i32,
+        };
+        let mut rect = zeroed();
+        if AUTO_CLOSE.load(Ordering::SeqCst)
+            && ACTIVE_WINDOW.load(Ordering::SeqCst) == window as isize
+            && GetWindowRect(window, &mut rect) != 0
+            && !inside(&rect, point)
+        {
+            PostMessageW(window, WM_CLOSE, 0, 0);
+        }
+        return 0;
+    }
     if message == WM_CLOSE {
         if cell.try_borrow_mut().is_err() {
             PostMessageW(window, WM_CLOSE, 0, 0);
@@ -251,6 +303,11 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
     if message == WM_COMMAND && w & 0xffff == CLOSE {
         PostMessageW(window, WM_CLOSE, 0, 0);
         return 0;
+    }
+    // DefWindowProc dispatches WM_SIZE synchronously from this message.
+    // Do not hold a state borrow while that nested resize is delivered.
+    if message == WM_WINDOWPOSCHANGED {
+        return DefWindowProcW(window, message, w, l);
     }
     let Ok(mut state) = cell.try_borrow_mut() else {
         return DefWindowProcW(window, message, w, l);
@@ -273,6 +330,9 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
             );
             state.copy = child(window, "BUTTON", "复制译文", WS_TABSTOP, COPY);
             state.close = child(window, "BUTTON", "关闭", WS_TABSTOP, CLOSE);
+            state.speak = child(window, "BUTTON", "🔊 朗读英文", WS_TABSTOP, SPEAK);
+            EnableWindow(state.speak, 0);
+            SetTimer(window, 1, 100, None);
             let hint = if AUTO_CLOSE.load(Ordering::SeqCst) {
                 "点击窗外自动关闭"
             } else {
@@ -295,7 +355,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
             EnableWindow(state.copy, 0);
             state.font(window);
             let theme = wide("DarkMode_Explorer");
-            for control in [state.body, state.copy, state.close] {
+            for control in [state.body, state.copy, state.close, state.speak] {
                 SetWindowTheme(control, theme.as_ptr(), null());
             }
             let dark: i32 = 1;
@@ -306,6 +366,30 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
                 size_of::<i32>() as u32,
             );
             state.layout(window);
+            0
+        }
+        UPDATE_SCROLLBAR => {
+            state.update_scrollbar();
+            0
+        }
+        WM_TIMER => {
+            if let Some(speech) = &state.speech {
+                let status = speech.status();
+                SetWindowTextW(
+                    state.speak,
+                    wide(if status.playing {
+                        "■ 停止"
+                    } else {
+                        "🔊 朗读英文"
+                    })
+                    .as_ptr(),
+                );
+                if let Some(error) = status.error {
+                    SetWindowTextW(state.status, wide(&error).as_ptr());
+                    ShowWindow(state.status, SW_SHOWNOACTIVATE);
+                    state.layout(window);
+                }
+            }
             0
         }
         WM_SIZE => {
@@ -337,6 +421,15 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
         }
         WM_COMMAND => {
             match w & 0xffff {
+                SPEAK if !state.source.is_empty() => {
+                    let source = state.source.clone();
+                    let speech = state.speech.get_or_insert_with(crate::speech::Speech::new);
+                    if speech.status().playing {
+                        speech.stop();
+                    } else {
+                        speech.play(&source);
+                    }
+                }
                 COPY if !state.text.is_empty() => {
                     let copied = arboard::Clipboard::new()
                         .and_then(|mut clipboard| clipboard.set_text(state.text.clone()))
@@ -482,6 +575,17 @@ impl TranslationPopup {
         }
         Ok(())
     }
+    pub fn set_source(&mut self, source: &str) {
+        if self.current() {
+            unsafe {
+                let cell =
+                    &*(GetWindowLongPtrW(self.window, GWLP_USERDATA) as *const RefCell<State>);
+                let mut state = cell.borrow_mut();
+                state.source = source.to_owned();
+                EnableWindow(state.speak, i32::from(!source.trim().is_empty()));
+            }
+        }
+    }
     /// A dismissed loading window stays dismissed when the network returns.
     pub fn finish(&mut self, token: u64, result: Result<&str, &str>) -> bool {
         if !self.current() {
@@ -609,6 +713,52 @@ mod tests {
     }
     #[test]
     #[ignore = "Creates a native floating window; requires interactive Windows desktop"]
+    fn native_scrollbar_tracks_content_and_window_size() {
+        unsafe fn visible(popup: &TranslationPopup) -> bool {
+            let mut msg: MSG = zeroed();
+            while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            let cell = &*(GetWindowLongPtrW(popup.window, GWLP_USERDATA) as *const RefCell<State>);
+            GetWindowLongPtrW(cell.borrow().body, GWL_STYLE) as u32 & WS_VSCROLL != 0
+        }
+        let mut popup = TranslationPopup::default();
+        popup.loading(70, false).unwrap();
+        assert!(popup.finish(70, Ok("eligible\n/ˈelɪdʒəbəl/\n\n有资格的；合适的")));
+        assert!(!unsafe { visible(&popup) });
+        let long = "A long sentence that should wrap in the translation window. ".repeat(180);
+        assert!(popup.finish(70, Ok(&long)));
+        assert!(unsafe { visible(&popup) });
+        assert!(popup.finish(70, Ok(&"line\n".repeat(12))));
+        unsafe {
+            SetWindowPos(
+                popup.window,
+                null_mut(),
+                0,
+                0,
+                700,
+                280,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            assert!(visible(&popup));
+            SetWindowPos(
+                popup.window,
+                null_mut(),
+                0,
+                0,
+                700,
+                1200,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            assert!(!visible(&popup));
+        }
+        assert!(popup.finish(70, Ok("short")));
+        assert!(!unsafe { visible(&popup) });
+        popup.close();
+    }
+    #[test]
+    #[ignore = "Creates a native floating window; requires interactive Windows desktop"]
     fn native_popup_dismissal_and_completion_lifecycle() {
         fn pump() {
             unsafe {
@@ -625,6 +775,11 @@ mod tests {
         popup.loading(7, true).unwrap();
         assert!(!popup.finish(6, Ok("stale")));
         assert!(popup.finish(7, Ok(RESULT)));
+        popup.set_source("Please check the deployment.");
+        unsafe {
+            let cell = &*(GetWindowLongPtrW(popup.window, GWLP_USERDATA) as *const RefCell<State>);
+            assert_eq!(cell.borrow().source, "Please check the deployment.");
+        }
         unsafe {
             let cell = &*(GetWindowLongPtrW(popup.window, GWLP_USERDATA) as *const RefCell<State>);
             let body = cell.borrow().body;

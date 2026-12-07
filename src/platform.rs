@@ -35,31 +35,65 @@ unsafe extern "system" fn dispatch_proc(
 const INPUT_TAG: usize = 0x464B4559;
 static USER_REVISION: AtomicU64 = AtomicU64::new(0);
 pub struct ActivityMonitor {
-    keyboard: HHOOK,
-    mouse: HHOOK,
+    thread_id: u32,
+    worker: Option<thread::JoinHandle<()>>,
 }
 impl ActivityMonitor {
     pub fn new() -> Result<Self> {
-        unsafe {
-            let module =
-                windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null());
-            let keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_activity), module, 0);
-            ensure!(!keyboard.is_null(), "无法安装键盘活动检测");
-            let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_activity), module, 0);
-            if mouse.is_null() {
+        let (ready, started) = std::sync::mpsc::sync_channel(1);
+        let worker = thread::Builder::new()
+            .name("fluentkey-input".into())
+            .spawn(move || unsafe {
+                let mut msg: MSG = zeroed();
+                // Create the message queue before exposing the thread ID.
+                PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE);
+                let module =
+                    windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null());
+                let keyboard =
+                    SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_activity), module, 0);
+                if keyboard.is_null() {
+                    let _ = ready.send(Err("无法安装键盘活动检测"));
+                    return;
+                }
+                let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_activity), module, 0);
+                if mouse.is_null() {
+                    UnhookWindowsHookEx(keyboard);
+                    let _ = ready.send(Err("无法安装鼠标活动检测"));
+                    return;
+                }
+                if ready
+                    .send(Ok(
+                        windows_sys::Win32::System::Threading::GetCurrentThreadId(),
+                    ))
+                    .is_ok()
+                {
+                    // Low-level callbacks are delivered by the thread's message pump.
+                    while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {}
+                }
+                UnhookWindowsHookEx(mouse);
                 UnhookWindowsHookEx(keyboard);
-                bail!("无法安装鼠标活动检测");
+            })
+            .context("无法启动输入监听线程")?;
+        let thread_id = started
+            .recv()
+            .context("输入监听线程提前退出")?
+            .map_err(anyhow::Error::msg)?;
+        Ok(Self {
+            thread_id,
+            worker: Some(worker),
+        })
+    }
+    pub fn stop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            if unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0) } != 0 {
+                let _ = worker.join();
             }
-            Ok(Self { keyboard, mouse })
         }
     }
 }
 impl Drop for ActivityMonitor {
     fn drop(&mut self) {
-        unsafe {
-            UnhookWindowsHookEx(self.keyboard);
-            UnhookWindowsHookEx(self.mouse);
-        }
+        self.stop();
     }
 }
 unsafe extern "system" fn keyboard_activity(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -450,7 +484,9 @@ fn capture_text(target: Target, max_chars: usize, select_all: bool) -> Result<(T
     }
     ensure!(target.untouched(), "读取期间检测到输入或焦点变化，请重试");
     keys(0x43)?;
-    let deadline = Instant::now() + Duration::from_millis(900);
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(if select_all { 900 } else { 2500 });
+    let mut retried = false;
     let text = loop {
         ensure!(target.untouched(), "读取期间检测到输入或焦点变化，请重试");
         if unsafe { GetClipboardSequenceNumber() } != marker_sequence {
@@ -461,11 +497,22 @@ fn capture_text(target: Target, max_chars: usize, select_all: bool) -> Result<(T
                 }
             }
         }
+        // Chat/web clients can miss the first synthetic copy while handling the
+        // released global shortcut. Retry only if no clipboard writer responded.
+        if !select_all
+            && !retried
+            && started.elapsed() >= Duration::from_millis(700)
+            && unsafe { GetClipboardSequenceNumber() } == marker_sequence
+        {
+            ensure!(target.untouched(), "读取期间检测到输入或焦点变化，请重试");
+            keys(0x43)?;
+            retried = true;
+        }
         if Instant::now() >= deadline {
             bail!(if select_all {
                 "未能复制文字，请确认光标在可编辑输入框中"
             } else {
-                "未能复制选区，请先用鼠标选中可复制的文字"
+                "未收到选区的复制结果。请确认此处支持 Ctrl+C、目标程序未以管理员权限运行，然后重新选择并重试"
             });
         }
         thread::sleep(Duration::from_millis(20));
@@ -583,12 +630,25 @@ mod tests {
     use super::*;
     use std::ptr::null;
     thread_local! { static ORIGINAL_EDIT_PROC: std::cell::Cell<isize> = const { std::cell::Cell::new(0) }; }
+    static SKIP_FIRST_COPY: AtomicBool = AtomicBool::new(false);
+    static SKIP_COPY_CHAR: AtomicBool = AtomicBool::new(false);
     unsafe extern "system" fn fixture_edit_proc(
         window: HWND,
         message: u32,
         w: WPARAM,
         l: LPARAM,
     ) -> LRESULT {
+        if message == WM_KEYDOWN
+            && w == 0x43
+            && GetKeyState(VK_CONTROL as i32) < 0
+            && SKIP_FIRST_COPY.swap(false, Ordering::SeqCst)
+        {
+            SKIP_COPY_CHAR.store(true, Ordering::SeqCst);
+            return 0;
+        }
+        if message == WM_CHAR && w == 3 && SKIP_COPY_CHAR.swap(false, Ordering::SeqCst) {
+            return 0;
+        }
         // Classic EDIT doesn't implement Ctrl+A; real applications (including
         // Slack) provide it. Give the isolated fixture that standard shortcut.
         if message == WM_KEYDOWN && w == 0x41 && GetKeyState(VK_CONTROL as i32) < 0 {
@@ -696,6 +756,7 @@ mod tests {
             destination.same_focus(),
             "Test fixture couldn't obtain foreground focus; no keys were injected"
         );
+        SKIP_FIRST_COPY.store(true, Ordering::SeqCst);
         let edit_id = edit as isize;
         let worker = thread::spawn(move || -> Result<()> {
             // A selected range in a read-only control simulates chat history.
@@ -703,7 +764,13 @@ mod tests {
                 SendMessageW(edit_id as HWND, EM_SETREADONLY, 1, 0);
                 SendMessageW(edit_id as HWND, EM_SETSEL, 8, 13);
             }
+            let copy_started = Instant::now();
             let selection = capture_selection(destination, 12000)?;
+            ensure!(
+                !SKIP_FIRST_COPY.load(Ordering::SeqCst)
+                    && copy_started.elapsed() >= Duration::from_millis(650),
+                "Fixture did not exercise the copy retry"
+            );
             ensure!(
                 selection == "check",
                 "Selection capture selected the wrong range or used Ctrl+A"

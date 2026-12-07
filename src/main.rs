@@ -5,6 +5,7 @@ mod config;
 mod hotkeys;
 mod platform;
 mod popup;
+mod speech;
 
 use anyhow::{ensure, Context, Result};
 use config::{credential, Config};
@@ -18,7 +19,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc, OnceLock,
     },
-    time::{Duration, Instant},
+    time::Instant,
 };
 use tray_icon::{
     menu::{Menu, MenuEvent, MenuItem},
@@ -121,6 +122,7 @@ enum JobKind {
 }
 enum WorkerEvent {
     Captured {
+        input: String,
         kind: JobKind,
         request: u64,
     },
@@ -141,6 +143,8 @@ struct App {
     hotkeys: Hotkeys,
     translation_menu: MenuItem,
     translation_result: String,
+    translation_source: String,
+    pending_translation_source: String,
     popup: popup::TranslationPopup,
     popup_started: bool,
     request: u64,
@@ -162,7 +166,7 @@ struct App {
     exit_requested: bool,
     context: egui::Context,
     actions: mpsc::Receiver<Action>,
-    _activity: platform::ActivityMonitor,
+    activity: platform::ActivityMonitor,
     config_notice: Option<String>,
 }
 impl App {
@@ -260,6 +264,8 @@ impl App {
             hotkeys,
             translation_menu,
             translation_result: String::new(),
+            translation_source: String::new(),
+            pending_translation_source: String::new(),
             popup: popup::TranslationPopup::default(),
             popup_started: false,
             request: 0,
@@ -281,7 +287,7 @@ impl App {
             exit_requested: false,
             context: ctx.clone(),
             actions,
-            _activity: activity,
+            activity,
             config_notice,
         })
     }
@@ -348,6 +354,7 @@ impl App {
             .loading(self.request, self.saved.translation_auto_close)
         {
             Ok(()) => {
+                self.popup.set_source(&self.translation_source);
                 self.popup
                     .finish(self.request, Ok(&self.translation_result));
             }
@@ -419,7 +426,11 @@ impl App {
                     ),
                 };
                 ensure!(!cancel.load(Ordering::SeqCst), "已取消当前任务");
-                let _ = tx.send(WorkerEvent::Captured { kind, request });
+                let _ = tx.send(WorkerEvent::Captured {
+                    kind,
+                    request,
+                    input: input.clone(),
+                });
                 post_action(Action::Worker);
                 ctx.request_repaint();
                 let text = if kind == JobKind::Translate {
@@ -498,13 +509,14 @@ impl App {
             Err(e) => self.status = format!("快捷键操作失败：{e}"),
         }
     }
-    fn exit(&self) -> ! {
+    fn exit(&mut self) -> ! {
         // No worker is active here, so clipboard guards have finished restoring.
         let _ = self.tray.set_visible(false);
         // Close native windows before terminating; active worker guards finished.
         unsafe {
             popup::close_active();
         }
+        self.activity.stop();
         std::process::exit(0)
     }
     fn menu_event(&mut self, event: MenuEvent, ctx: &egui::Context) {
@@ -529,8 +541,13 @@ impl App {
     fn pump_worker(&mut self) {
         while let Ok(event) = self.rx.try_recv() {
             match event {
-                WorkerEvent::Captured { kind, request } => {
+                WorkerEvent::Captured {
+                    kind,
+                    request,
+                    input,
+                } => {
                     if kind == JobKind::Translate {
+                        self.pending_translation_source = input;
                         self.status = "正在翻译为中文…".into();
                         self.popup_started = true;
                         if let Err(error) = self
@@ -563,6 +580,8 @@ impl App {
                         }
                         match text {
                             Some(text) => {
+                                self.translation_source = self.pending_translation_source.clone();
+                                self.popup.set_source(&self.translation_source);
                                 self.popup.finish(request, Ok(&text));
                                 self.translation_result = text;
                             }
@@ -585,7 +604,6 @@ impl App {
 }
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        ctx.request_repaint_after(Duration::from_millis(100));
         if ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
