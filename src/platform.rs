@@ -281,13 +281,46 @@ fn keys(code: u16) -> Result<()> {
     }
     Ok(())
 }
-fn wait_release() -> Result<()> {
-    let until = Instant::now() + Duration::from_secs(2);
-    while (8..=254).any(|k| unsafe { GetAsyncKeyState(k) } < 0) {
-        ensure!(Instant::now() < until, "请松开快捷键后再试");
-        thread::sleep(Duration::from_millis(15));
+const MODIFIER_KEYS: [(u16, &str); 11] = [
+    (VK_SHIFT, "Shift"),
+    (VK_LSHIFT, "Shift"),
+    (VK_RSHIFT, "Shift"),
+    (VK_CONTROL, "Ctrl"),
+    (VK_LCONTROL, "Ctrl"),
+    (VK_RCONTROL, "Ctrl"),
+    (VK_MENU, "Alt"),
+    (VK_LMENU, "Alt"),
+    (VK_RMENU, "Alt"),
+    (VK_LWIN, "Win"),
+    (VK_RWIN, "Win"),
+];
+#[cfg(test)]
+fn is_blocking_release_key(vk: i32) -> bool {
+    MODIFIER_KEYS.iter().any(|&(code, _)| code as i32 == vk)
+}
+fn held_modifier_names() -> Vec<&'static str> {
+    let mut names = Vec::new();
+    for &(vk, name) in &MODIFIER_KEYS {
+        if unsafe { GetAsyncKeyState(vk as i32) } < 0 && !names.contains(&name) {
+            names.push(name);
+        }
     }
-    Ok(())
+    names
+}
+fn wait_release() -> Result<()> {
+    let until = Instant::now() + Duration::from_secs(3);
+    loop {
+        let held = held_modifier_names();
+        if held.is_empty() {
+            return Ok(());
+        }
+        ensure!(
+            Instant::now() < until,
+            "请松开快捷键后再试（未释放：{}）",
+            held.join("+")
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 // Eagerly copy HGLOBAL formats, including Unicode, HTML, RTF, DIB and file lists.
@@ -480,7 +513,7 @@ fn capture_text(target: Target, max_chars: usize, select_all: bool) -> Result<(T
     ensure!(target.untouched(), "读取期间检测到输入或焦点变化，请重试");
     if select_all {
         keys(0x41)?;
-        thread::sleep(Duration::from_millis(65));
+        thread::sleep(Duration::from_millis(45));
     }
     ensure!(target.untouched(), "读取期间检测到输入或焦点变化，请重试");
     keys(0x43)?;
@@ -515,7 +548,7 @@ fn capture_text(target: Target, max_chars: usize, select_all: bool) -> Result<(T
                 "未收到选区的复制结果。请确认此处支持 Ctrl+C、目标程序未以管理员权限运行，然后重新选择并重试"
             });
         }
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(10));
     };
     ensure!(target.untouched(), "读取期间检测到输入或焦点变化，已停止");
     snapshot.restore()?;
@@ -562,7 +595,7 @@ fn copy_all(
     snapshot.claim();
     let marker_sequence = unsafe { GetClipboardSequenceNumber() };
     keys(0x41)?;
-    thread::sleep(Duration::from_millis(80));
+    thread::sleep(Duration::from_millis(55));
     ensure_target(target, cancel)?;
     keys(0x43)?;
     let deadline = Instant::now() + Duration::from_millis(1200);
@@ -577,7 +610,7 @@ fn copy_all(
             }
         }
         ensure!(Instant::now() < deadline, "无法核对目标输入框的当前内容");
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(10));
     }
 }
 pub fn paste(target: Target, original: &str, text: &str, cancel: &AtomicBool) -> Result<()> {
@@ -595,13 +628,19 @@ pub fn paste(target: Target, original: &str, text: &str, cancel: &AtomicBool) ->
     snapshot.claim();
     ensure_target(target, cancel)?;
     keys(0x56)?;
-    thread::sleep(Duration::from_millis(500));
+    thread::sleep(Duration::from_millis(120));
     // A successful SendInput only queues events. Read back the editor before
     // reporting success, so rejected/delayed Electron pastes aren't silent.
-    let actual = copy_all(target, &mut clipboard, &mut snapshot, cancel)
+    let expected = canonical_text(text);
+    let mut actual = copy_all(target, &mut clipboard, &mut snapshot, cancel)
         .context("已尝试粘贴，但无法确认替换结果")?;
+    if canonical_text(&actual) != expected {
+        thread::sleep(Duration::from_millis(250));
+        actual = copy_all(target, &mut clipboard, &mut snapshot, cancel)
+            .context("已尝试粘贴，但无法确认替换结果")?;
+    }
     ensure!(
-        canonical_text(&actual) == canonical_text(text),
+        canonical_text(&actual) == expected,
         "未确认目标输入框已替换，请在结果面板手动复制"
     );
     ensure_target(target, cancel)?;
@@ -888,5 +927,14 @@ mod tests {
             canonical_text("original"),
             canonical_text("original edited")
         );
+    }
+    #[test]
+    fn release_wait_ignores_ime_and_oem_virtual_keys() {
+        assert!(is_blocking_release_key(VK_MENU as i32));
+        assert!(is_blocking_release_key(VK_CONTROL as i32));
+        assert!(!is_blocking_release_key(0x44)); // KeyD
+        assert!(!is_blocking_release_key(0x15)); // VK_KANA / IME
+        assert!(!is_blocking_release_key(0xE7)); // VK_PACKET
+        assert!(!is_blocking_release_key(0xFF));
     }
 }

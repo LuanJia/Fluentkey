@@ -5,6 +5,7 @@ use std::{
     mem::{size_of, zeroed},
     ptr::{null, null_mut},
     sync::atomic::{AtomicBool, AtomicIsize, Ordering},
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::{
@@ -20,7 +21,10 @@ use windows_sys::Win32::{
 
 const COPY: usize = 1001;
 const CLOSE: usize = 1002;
+const HEADING: i32 = 1003;
 const SPEAK: usize = 1004;
+const STATUS_CTRL: i32 = 1005;
+const FOOTER_CTRL: i32 = 1006;
 const UPDATE_SCROLLBAR: u32 = WM_APP + 31;
 const OUTSIDE_CLICK: u32 = WM_APP + 32;
 static ACTIVE_WINDOW: AtomicIsize = AtomicIsize::new(0);
@@ -44,10 +48,12 @@ pub unsafe fn close_active() {
     if !window.is_null() {
         DestroyWindow(window);
     }
+    crate::quick_popup::close_active();
 }
 
 /// Called by the existing mouse hook. Never changes focus or blocks on UI work.
 pub fn mouse_down(point: POINT) {
+    crate::quick_popup::mouse_down(point);
     let window = ACTIVE_WINDOW.load(Ordering::SeqCst) as HWND;
     if window.is_null() || !AUTO_CLOSE.load(Ordering::SeqCst) {
         return;
@@ -69,6 +75,10 @@ struct State {
     speak: HWND,
     source: String,
     speech: Option<crate::speech::Speech>,
+    last_playing: bool,
+    status_error: bool,
+    last_speech_error: Option<String>,
+    copied_at: Option<Instant>,
     footer: HWND,
     font: HFONT,
     scale: f32,
@@ -87,6 +97,10 @@ impl State {
             speak: null_mut(),
             source: String::new(),
             speech: None,
+            last_playing: false,
+            status_error: false,
+            last_speech_error: None,
+            copied_at: None,
             footer: null_mut(),
             font: null_mut(),
             scale: 1.0,
@@ -248,14 +262,24 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
             FillRect(dc, &rect, brush);
             return 1;
         }
-        SetTextColor(
-            dc,
-            if GetDlgCtrlID(l as HWND) == 1003 {
-                rgb(114, 232, 190)
+        let ctrl_id = GetDlgCtrlID(l as HWND);
+        let color = if ctrl_id == HEADING {
+            rgb(114, 232, 190)
+        } else if ctrl_id == STATUS_CTRL {
+            let pointer = GetWindowLongPtrW(window, GWLP_USERDATA) as *const RefCell<State>;
+            let is_err =
+                !pointer.is_null() && (*pointer).try_borrow().is_ok_and(|s| s.status_error);
+            if is_err {
+                rgb(255, 188, 110)
             } else {
-                rgb(229, 236, 242)
-            },
-        );
+                rgb(135, 153, 173)
+            }
+        } else if ctrl_id == FOOTER_CTRL {
+            rgb(135, 153, 173)
+        } else {
+            rgb(229, 236, 242)
+        };
+        SetTextColor(dc, color);
         return brush as LRESULT;
     }
     let pointer = GetWindowLongPtrW(window, GWLP_USERDATA) as *mut RefCell<State>;
@@ -300,22 +324,32 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
         }
         return 0;
     }
-    if message == WM_COMMAND && w & 0xffff == CLOSE {
+    if (message == WM_COMMAND && w & 0xffff == CLOSE) || (message == WM_KEYDOWN && w == 0x1B) {
         PostMessageW(window, WM_CLOSE, 0, 0);
         return 0;
     }
-    // DefWindowProc dispatches WM_SIZE synchronously from this message.
-    // Do not hold a state borrow while that nested resize is delivered.
-    if message == WM_WINDOWPOSCHANGED {
-        return DefWindowProcW(window, message, w, l);
-    }
-    let Ok(mut state) = cell.try_borrow_mut() else {
-        return DefWindowProcW(window, message, w, l);
-    };
+    // Only borrow `cell` inside arms that need it; never hold a borrow across
+    // `DefWindowProcW` (e.g. `WM_NCLBUTTONDOWN` / `WM_SYSCOMMAND` modal resize loops
+    // or `WM_WINDOWPOSCHANGED`), which synchronously dispatch `WM_SIZE`.
     match message {
         WM_CREATE => {
-            state.heading = child(window, "STATIC", "FluentKey · 中文翻译", 0, 1003);
-            state.status = child(window, "STATIC", "正在翻译选中的文字…", 0, 0);
+            let Ok(mut state) = cell.try_borrow_mut() else {
+                return -1;
+            };
+            state.heading = child(
+                window,
+                "STATIC",
+                "FluentKey · 中文翻译",
+                0,
+                HEADING as usize,
+            );
+            state.status = child(
+                window,
+                "STATIC",
+                "正在翻译选中的文字…",
+                0,
+                STATUS_CTRL as usize,
+            );
             state.body = child(
                 window,
                 "EDIT",
@@ -338,7 +372,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
             } else {
                 "自动关闭已关闭"
             };
-            state.footer = child(window, "STATIC", hint, 0, 0);
+            state.footer = child(window, "STATIC", hint, 0, FOOTER_CTRL as usize);
             if [
                 state.heading,
                 state.status,
@@ -365,47 +399,86 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
                 &dark as *const _ as *const _,
                 size_of::<i32>() as u32,
             );
+            let corner_round: i32 = 2;
+            DwmSetWindowAttribute(
+                window,
+                33,
+                &corner_round as *const _ as *const _,
+                size_of::<i32>() as u32,
+            );
+            let border = rgb(43, 53, 66);
+            DwmSetWindowAttribute(
+                window,
+                34,
+                &border as *const _ as *const _,
+                size_of::<u32>() as u32,
+            );
             state.layout(window);
             0
         }
         UPDATE_SCROLLBAR => {
-            state.update_scrollbar();
+            if let Ok(state) = cell.try_borrow() {
+                state.update_scrollbar();
+            }
             0
         }
         WM_TIMER => {
+            let Ok(mut state) = cell.try_borrow_mut() else {
+                return 0;
+            };
+            if state
+                .copied_at
+                .is_some_and(|t| t.elapsed() >= Duration::from_millis(1500))
+            {
+                state.copied_at = None;
+                SetWindowTextW(state.copy, wide("复制译文").as_ptr());
+            }
             if let Some(speech) = &state.speech {
                 let status = speech.status();
-                SetWindowTextW(
-                    state.speak,
-                    wide(if status.playing {
-                        "■ 停止"
-                    } else {
-                        "🔊 朗读英文"
-                    })
-                    .as_ptr(),
-                );
-                if let Some(error) = status.error {
-                    SetWindowTextW(state.status, wide(&error).as_ptr());
-                    ShowWindow(state.status, SW_SHOWNOACTIVATE);
-                    state.layout(window);
+                if status.playing != state.last_playing {
+                    state.last_playing = status.playing;
+                    SetWindowTextW(
+                        state.speak,
+                        wide(if status.playing {
+                            "■ 停止"
+                        } else {
+                            "🔊 朗读英文"
+                        })
+                        .as_ptr(),
+                    );
+                }
+                if status.error != state.last_speech_error {
+                    state.last_speech_error = status.error.clone();
+                    if let Some(error) = status.error {
+                        state.status_error = true;
+                        SetWindowTextW(state.status, wide(&error).as_ptr());
+                        ShowWindow(state.status, SW_SHOWNOACTIVATE);
+                        state.layout(window);
+                    }
                 }
             }
             0
         }
         WM_SIZE => {
-            state.layout(window);
+            if let Ok(state) = cell.try_borrow() {
+                state.layout(window);
+            }
             0
         }
         WM_GETMINMAXINFO => {
-            let info = &mut *(l as *mut MINMAXINFO);
-            info.ptMinTrackSize = POINT {
-                x: state.px(500),
-                y: state.px(280),
-            };
+            if let Ok(state) = cell.try_borrow() {
+                let info = &mut *(l as *mut MINMAXINFO);
+                info.ptMinTrackSize = POINT {
+                    x: state.px(500),
+                    y: state.px(280),
+                };
+            }
             0
         }
         WM_DPICHANGED => {
-            state.font(window);
+            if let Ok(mut state) = cell.try_borrow_mut() {
+                state.font(window);
+            }
             let rect = &*(l as *const RECT);
             SetWindowPos(
                 window,
@@ -416,10 +489,15 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
                 rect.bottom - rect.top,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
-            state.layout(window);
+            if let Ok(state) = cell.try_borrow() {
+                state.layout(window);
+            }
             0
         }
         WM_COMMAND => {
+            let Ok(mut state) = cell.try_borrow_mut() else {
+                return 0;
+            };
             match w & 0xffff {
                 SPEAK if !state.source.is_empty() => {
                     let source = state.source.clone();
@@ -434,10 +512,13 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
                     let copied = arboard::Clipboard::new()
                         .and_then(|mut clipboard| clipboard.set_text(state.text.clone()))
                         .is_ok();
+                    if copied {
+                        state.copied_at = Some(Instant::now());
+                    }
                     SetWindowTextW(
                         state.copy,
                         wide(if copied {
-                            "已复制"
+                            "已复制 ✓"
                         } else {
                             "复制失败，重试"
                         })
@@ -597,16 +678,17 @@ impl TranslationPopup {
             if state.token != token {
                 return false;
             }
-            let (body, status) = match result {
+            let (body, status, is_err) = match result {
                 Ok(text) => {
                     state.text = text.to_owned();
-                    (text, "")
+                    (text, "", false)
                 }
                 Err(error) => {
                     state.text.clear();
-                    (error, "翻译失败")
+                    (error, "翻译失败", true)
                 }
             };
+            state.status_error = is_err;
             let (body_window, status_window, copy, enabled) =
                 (state.body, state.status, state.copy, !state.text.is_empty());
             drop(state);
@@ -820,6 +902,49 @@ mod tests {
         });
         pump();
         assert!(popup.current());
+        popup.close();
+    }
+    #[test]
+    #[ignore = "Creates a native floating window; requires interactive Windows desktop"]
+    fn enlarging_window_resizes_body_and_footer_controls() {
+        let mut popup = TranslationPopup::default();
+        popup.loading(71, false).unwrap();
+        let long = "A long paragraph that wraps in the translation popup. ".repeat(40);
+        assert!(popup.finish(71, Ok(&long)));
+        unsafe {
+            let cell = &*(GetWindowLongPtrW(popup.window, GWLP_USERDATA) as *const RefCell<State>);
+            let (body, close) = {
+                let state = cell.borrow();
+                (state.body, state.close)
+            };
+            let mut before_body: RECT = zeroed();
+            let mut before_close: RECT = zeroed();
+            GetWindowRect(body, &mut before_body);
+            GetWindowRect(close, &mut before_close);
+
+            SendMessageW(popup.window, WM_ENTERSIZEMOVE, 0, 0);
+            assert!(cell.try_borrow_mut().is_ok());
+            SetWindowPos(
+                popup.window,
+                null_mut(),
+                0,
+                0,
+                920,
+                720,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            SendMessageW(popup.window, WM_EXITSIZEMOVE, 0, 0);
+
+            let mut after_body: RECT = zeroed();
+            let mut after_close: RECT = zeroed();
+            GetWindowRect(body, &mut after_body);
+            GetWindowRect(close, &mut after_close);
+
+            assert!(after_body.right - after_body.left > before_body.right - before_body.left);
+            assert!(after_body.bottom - after_body.top > before_body.bottom - before_body.top);
+            assert!(after_close.left > before_close.left);
+            assert!(after_close.top > before_close.top);
+        }
         popup.close();
     }
 }

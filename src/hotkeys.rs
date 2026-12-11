@@ -7,6 +7,7 @@ use std::str::FromStr;
 pub struct Hotkeys {
     pub rewrite: HotKey,
     pub translate: HotKey,
+    pub quick_translate: HotKey,
 }
 fn parse(text: &str, label: &str) -> Result<HotKey> {
     let key =
@@ -22,15 +23,20 @@ impl Hotkeys {
         let keys = Self {
             rewrite: parse(&config.hotkey, "英文润色快捷键")?,
             translate: parse(&config.translation_hotkey, "中文翻译快捷键")?,
+            quick_translate: parse(&config.quick_translate_hotkey, "随手翻译快捷键")?,
         };
         ensure!(
             keys.rewrite != keys.translate,
             "英文润色和中文翻译不能使用相同快捷键"
         );
+        ensure!(
+            keys.rewrite != keys.quick_translate && keys.translate != keys.quick_translate,
+            "随手翻译不能与其他功能使用相同快捷键"
+        );
         Ok(keys)
     }
-    pub fn keys(self) -> [HotKey; 2] {
-        [self.rewrite, self.translate]
+    pub fn keys(self) -> [HotKey; 3] {
+        [self.rewrite, self.translate, self.quick_translate]
     }
     pub fn additions(self, old: Option<Self>) -> Vec<HotKey> {
         self.keys()
@@ -80,11 +86,15 @@ mod tests {
     fn conflicts_and_swaps() {
         let mut config = Config::default();
         let old = Hotkeys::from_config(&config).unwrap();
-        assert_eq!(old.additions(None).len(), 2);
+        assert_eq!(old.additions(None).len(), 3);
         config.translation_hotkey = config.hotkey.clone();
+        assert!(Hotkeys::from_config(&config).is_err());
+        config.translation_hotkey = "Alt+KeyD".into();
+        config.quick_translate_hotkey = config.hotkey.clone();
         assert!(Hotkeys::from_config(&config).is_err());
         config.hotkey = "Alt+KeyD".into();
         config.translation_hotkey = "Alt+KeyF".into();
+        config.quick_translate_hotkey = "Alt+KeyC".into();
         let swapped = Hotkeys::from_config(&config).unwrap();
         assert!(swapped.additions(Some(old)).is_empty());
         assert!(old.removals(swapped).is_empty());

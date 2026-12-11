@@ -26,6 +26,7 @@ pub struct Config {
     pub translation_auto_close: bool,
     #[serde(deserialize_with = "deserialize_translation_prompt")]
     pub translation_prompt: String,
+    pub quick_translate_hotkey: String,
 }
 fn deserialize_translation_prompt<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -51,6 +52,7 @@ impl Default for Config {
             translation_hotkey: "Alt+KeyD".into(),
             translation_auto_close: true,
             translation_prompt: TRANSLATION_PROMPT.into(),
+            quick_translate_hotkey: "Alt+KeyC".into(),
         }
     }
 }
@@ -223,6 +225,7 @@ mod tests {
             translation_hotkey: "Control+Shift+KeyD".into(),
             translation_auto_close: false,
             translation_prompt: "Translate selections into Chinese.".into(),
+            quick_translate_hotkey: "Control+Shift+KeyC".into(),
         };
         latest.save_at(&path).unwrap();
         let (loaded, notice) = Config::load_at(&path).unwrap();
@@ -268,6 +271,7 @@ mod tests {
         assert_eq!(config.translation_hotkey, "Alt+KeyD");
         assert!(config.translation_auto_close);
         assert_eq!(config.translation_prompt, TRANSLATION_PROMPT);
+        assert_eq!(config.quick_translate_hotkey, "Alt+KeyC");
         let enabled = Config {
             start_at_login: true,
             ..Default::default()

@@ -43,15 +43,21 @@ impl Speech {
                                 let category: ISpObjectTokenCategory =
                                     CoCreateInstance(&SpObjectTokenCategory, None, CLSCTX_ALL)?;
                                 category.SetId(SPCAT_VOICES, false)?;
-                                // Prefer US English; accept another installed English voice.
-                                let token = category
-                                    .EnumTokens(w!("Language=409"), PCWSTR::null())?
-                                    .Item(0)
-                                    .or_else(|_| {
-                                        category
-                                            .EnumTokens(w!("Language=809"), PCWSTR::null())?
-                                            .Item(0)
-                                    })?;
+                                // Prefer US English; accept other installed English voices.
+                                let token = [
+                                    w!("Language=409"),
+                                    w!("Language=809"),
+                                    w!("Language=C09"),
+                                    w!("Language=1009"),
+                                ]
+                                .into_iter()
+                                .find_map(|query| {
+                                    category
+                                        .EnumTokens(query, PCWSTR::null())
+                                        .ok()
+                                        .and_then(|tokens| tokens.Item(0).ok())
+                                })
+                                .ok_or_else(windows::core::Error::from_win32)?;
                                 created.SetVoice(&token)?;
                                 voice = Some(created);
                             }
