@@ -25,6 +25,7 @@ const HEADING: i32 = 1003;
 const SPEAK: usize = 1004;
 const STATUS_CTRL: i32 = 1005;
 const FOOTER_CTRL: i32 = 1006;
+const PIN: usize = 1007;
 const UPDATE_SCROLLBAR: u32 = WM_APP + 31;
 const OUTSIDE_CLICK: u32 = WM_APP + 32;
 static ACTIVE_WINDOW: AtomicIsize = AtomicIsize::new(0);
@@ -42,6 +43,22 @@ fn rgb(r: u32, g: u32, b: u32) -> u32 {
 }
 fn inside(rect: &RECT, point: POINT) -> bool {
     point.x >= rect.left && point.x < rect.right && point.y >= rect.top && point.y < rect.bottom
+}
+fn footer_hint(pinned: bool, auto_close: bool) -> &'static str {
+    if pinned {
+        "已置顶 · 不自动关闭"
+    } else if auto_close {
+        "点击窗外自动关闭"
+    } else {
+        "自动关闭已关闭"
+    }
+}
+fn pin_label(pinned: bool) -> &'static str {
+    if pinned {
+        "📌 已置顶"
+    } else {
+        "📌 置顶"
+    }
 }
 pub unsafe fn close_active() {
     let window = ACTIVE_WINDOW.load(Ordering::SeqCst) as HWND;
@@ -66,8 +83,10 @@ pub fn mouse_down(point: POINT) {
 struct State {
     token: u64,
     owned: bool,
+    pinned: bool,
     text: String,
     heading: HWND,
+    pin: HWND,
     status: HWND,
     body: HWND,
     copy: HWND,
@@ -88,8 +107,10 @@ impl State {
         Self {
             token,
             owned: false,
+            pinned: false,
             text: String::new(),
             heading: null_mut(),
+            pin: null_mut(),
             status: null_mut(),
             body: null_mut(),
             copy: null_mut(),
@@ -130,6 +151,7 @@ impl State {
         if !font.is_null() {
             for child in [
                 self.heading,
+                self.pin,
                 self.status,
                 self.body,
                 self.copy,
@@ -174,7 +196,16 @@ impl State {
         let w = rect.right;
         let h = rect.bottom;
         let p = self.px(18);
-        MoveWindow(self.heading, p, p, w - 2 * p, self.px(24), 1);
+        let pin_w = self.px(88);
+        MoveWindow(
+            self.heading,
+            p,
+            p,
+            (w - 2 * p - pin_w - self.px(8)).max(self.px(100)),
+            self.px(24),
+            1,
+        );
+        MoveWindow(self.pin, w - p - pin_w, self.px(14), pin_w, self.px(28), 1);
         MoveWindow(self.status, p, self.px(46), w - 2 * p, self.px(22), 1);
         let body_top = if GetWindowTextLengthW(self.status) > 0 {
             76
@@ -199,7 +230,14 @@ impl State {
             self.px(30),
             1,
         );
-        MoveWindow(self.footer, p, bottom, self.px(130), self.px(30), 1);
+        MoveWindow(
+            self.footer,
+            p,
+            bottom,
+            (w - 2 * p - self.px(318)).max(self.px(130)),
+            self.px(30),
+            1,
+        );
         MoveWindow(
             self.copy,
             w - p - self.px(204),
@@ -307,7 +345,9 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
             y: l as i32,
         };
         let mut rect = zeroed();
-        if AUTO_CLOSE.load(Ordering::SeqCst)
+        let pinned = cell.try_borrow().map_or(true, |s| s.pinned);
+        if !pinned
+            && AUTO_CLOSE.load(Ordering::SeqCst)
             && ACTIVE_WINDOW.load(Ordering::SeqCst) == window as isize
             && GetWindowRect(window, &mut rect) != 0
             && !inside(&rect, point)
@@ -343,6 +383,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
                 0,
                 HEADING as usize,
             );
+            state.pin = child(window, "BUTTON", pin_label(false), WS_TABSTOP, PIN);
             state.status = child(
                 window,
                 "STATIC",
@@ -367,14 +408,11 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
             state.speak = child(window, "BUTTON", "🔊 朗读英文", WS_TABSTOP, SPEAK);
             EnableWindow(state.speak, 0);
             SetTimer(window, 1, 100, None);
-            let hint = if AUTO_CLOSE.load(Ordering::SeqCst) {
-                "点击窗外自动关闭"
-            } else {
-                "自动关闭已关闭"
-            };
+            let hint = footer_hint(state.pinned, AUTO_CLOSE.load(Ordering::SeqCst));
             state.footer = child(window, "STATIC", hint, 0, FOOTER_CTRL as usize);
             if [
                 state.heading,
+                state.pin,
                 state.status,
                 state.body,
                 state.copy,
@@ -389,7 +427,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
             EnableWindow(state.copy, 0);
             state.font(window);
             let theme = wide("DarkMode_Explorer");
-            for control in [state.body, state.copy, state.close, state.speak] {
+            for control in [state.body, state.pin, state.copy, state.close, state.speak] {
                 SetWindowTheme(control, theme.as_ptr(), null());
             }
             let dark: i32 = 1;
@@ -499,6 +537,26 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
                 return 0;
             };
             match w & 0xffff {
+                PIN => {
+                    state.pinned = !state.pinned;
+                    let pinned = state.pinned;
+                    let (pin_hwnd, footer_hwnd) = (state.pin, state.footer);
+                    drop(state);
+                    SetWindowTextW(pin_hwnd, wide(pin_label(pinned)).as_ptr());
+                    SetWindowTextW(
+                        footer_hwnd,
+                        wide(footer_hint(pinned, AUTO_CLOSE.load(Ordering::SeqCst))).as_ptr(),
+                    );
+                    SetWindowPos(
+                        window,
+                        if pinned { HWND_TOPMOST } else { HWND_NOTOPMOST },
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
                 SPEAK if !state.source.is_empty() => {
                     let source = state.source.clone();
                     let speech = state.speech.get_or_insert_with(crate::speech::Speech::new);
@@ -561,16 +619,11 @@ impl TranslationPopup {
             unsafe {
                 let cell =
                     &*(GetWindowLongPtrW(self.window, GWLP_USERDATA) as *const RefCell<State>);
-                let footer = cell.borrow().footer;
-                SetWindowTextW(
-                    footer,
-                    wide(if enabled {
-                        "点击窗外自动关闭"
-                    } else {
-                        "自动关闭已关闭"
-                    })
-                    .as_ptr(),
-                );
+                let (footer, pinned) = {
+                    let s = cell.borrow();
+                    (s.footer, s.pinned)
+                };
+                SetWindowTextW(footer, wide(footer_hint(pinned, enabled)).as_ptr());
             }
         }
     }
@@ -946,5 +999,60 @@ mod tests {
             assert!(after_close.top > before_close.top);
         }
         popup.close();
+    }
+    #[test]
+    fn pin_labels_and_footer_hints_reflect_state() {
+        assert_eq!(pin_label(false), "📌 置顶");
+        assert_eq!(pin_label(true), "📌 已置顶");
+        assert_eq!(footer_hint(true, true), "已置顶 · 不自动关闭");
+        assert_eq!(footer_hint(true, false), "已置顶 · 不自动关闭");
+        assert_eq!(footer_hint(false, true), "点击窗外自动关闭");
+        assert_eq!(footer_hint(false, false), "自动关闭已关闭");
+    }
+    #[test]
+    #[ignore = "Creates a native floating window; requires interactive Windows desktop"]
+    fn pinning_prevents_outside_click_close_and_toggles_topmost() {
+        fn pump() {
+            unsafe {
+                let mut msg: MSG = zeroed();
+                while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        }
+        let mut popup = TranslationPopup::default();
+        popup.loading(72, true).unwrap();
+        let mut rect: RECT = unsafe { zeroed() };
+        unsafe {
+            GetWindowRect(popup.window, &mut rect);
+            SendMessageW(popup.window, WM_COMMAND, PIN, 0);
+        }
+        pump();
+        unsafe {
+            let ex_style = GetWindowLongPtrW(popup.window, GWL_EXSTYLE) as u32;
+            assert_ne!(ex_style & WS_EX_TOPMOST, 0);
+        }
+        mouse_down(POINT {
+            x: rect.right + 50,
+            y: rect.top + 10,
+        });
+        pump();
+        assert!(popup.current());
+
+        unsafe {
+            SendMessageW(popup.window, WM_COMMAND, PIN, 0);
+        }
+        pump();
+        unsafe {
+            let ex_style = GetWindowLongPtrW(popup.window, GWL_EXSTYLE) as u32;
+            assert_eq!(ex_style & WS_EX_TOPMOST, 0);
+        }
+        mouse_down(POINT {
+            x: rect.right + 50,
+            y: rect.top + 10,
+        });
+        pump();
+        assert!(!popup.current());
     }
 }

@@ -29,6 +29,7 @@ const INPUT_EDIT: i32 = 2006;
 const OUTPUT_LABEL: i32 = 2007;
 const OUTPUT_EDIT: i32 = 2008;
 const FOOTER_CTRL: i32 = 2009;
+const PIN: usize = 2010;
 
 const EN_CHANGE_CODE: usize = 0x0300;
 const TIMER_UI: usize = 1;
@@ -61,6 +62,20 @@ fn rgb(r: u32, g: u32, b: u32) -> u32 {
 }
 fn inside(rect: &RECT, point: POINT) -> bool {
     point.x >= rect.left && point.x < rect.right && point.y >= rect.top && point.y < rect.bottom
+}
+fn footer_hint(pinned: bool) -> &'static str {
+    if pinned {
+        "已置顶 · 不自动关闭 · Ctrl+Enter 立即"
+    } else {
+        "停顿 1.5 秒自动翻译 · Ctrl+Enter 立即"
+    }
+}
+fn pin_label(pinned: bool) -> &'static str {
+    if pinned {
+        "📌 已置顶"
+    } else {
+        "📌 置顶"
+    }
 }
 unsafe fn read_window_text(hwnd: HWND) -> String {
     let len = GetWindowTextLengthW(hwnd);
@@ -95,10 +110,12 @@ type TranslateCallback = Rc<dyn Fn(u64, String)>;
 struct State {
     token: u64,
     owned: bool,
+    pinned: bool,
     on_translate: TranslateCallback,
     last_sent: String,
     output_text: String,
     heading: HWND,
+    pin: HWND,
     status: HWND,
     input: HWND,
     output_label: HWND,
@@ -119,10 +136,12 @@ impl State {
         Self {
             token: 0,
             owned: false,
+            pinned: false,
             on_translate,
             last_sent: String::new(),
             output_text: String::new(),
             heading: null_mut(),
+            pin: null_mut(),
             status: null_mut(),
             input: null_mut(),
             output_label: null_mut(),
@@ -162,6 +181,7 @@ impl State {
         if !font.is_null() {
             for child in [
                 self.heading,
+                self.pin,
                 self.status,
                 self.input,
                 self.output_label,
@@ -207,8 +227,17 @@ impl State {
         let h = rect.bottom;
         let p = self.px(18);
         let cw = (w - 2 * p).max(self.px(100));
+        let pin_w = self.px(88);
 
-        MoveWindow(self.heading, p, self.px(14), cw, self.px(24), 1);
+        MoveWindow(
+            self.heading,
+            p,
+            self.px(14),
+            (cw - pin_w - self.px(8)).max(self.px(100)),
+            self.px(24),
+            1,
+        );
+        MoveWindow(self.pin, w - p - pin_w, self.px(12), pin_w, self.px(26), 1);
         MoveWindow(self.status, p, self.px(40), cw, self.px(20), 1);
 
         let input_top = self.px(66);
@@ -456,7 +485,9 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
             y: l as i32,
         };
         let mut rect = zeroed();
-        if AUTO_CLOSE.load(Ordering::SeqCst)
+        let pinned = cell.try_borrow().map_or(true, |s| s.pinned);
+        if !pinned
+            && AUTO_CLOSE.load(Ordering::SeqCst)
             && ACTIVE_WINDOW.load(Ordering::SeqCst) == window as isize
             && GetWindowRect(window, &mut rect) != 0
             && !inside(&rect, point)
@@ -516,6 +547,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
                 0,
                 HEADING as usize,
             );
+            state.pin = child(window, "BUTTON", pin_label(false), WS_TABSTOP, PIN);
             state.status = child(
                 window,
                 "STATIC",
@@ -561,12 +593,13 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
             state.footer = child(
                 window,
                 "STATIC",
-                "停顿 1.5 秒自动翻译 · Ctrl+Enter 立即",
+                footer_hint(state.pinned),
                 0,
                 FOOTER_CTRL as usize,
             );
             if [
                 state.heading,
+                state.pin,
                 state.status,
                 state.input,
                 state.output_label,
@@ -588,6 +621,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
             state.font(window);
             let theme = wide("DarkMode_Explorer");
             for control in [
+                state.pin,
                 state.input,
                 state.output,
                 state.clear,
@@ -731,6 +765,23 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
                 return 0;
             }
             match id {
+                PIN => {
+                    state.pinned = !state.pinned;
+                    let pinned = state.pinned;
+                    let (pin_hwnd, footer_hwnd) = (state.pin, state.footer);
+                    drop(state);
+                    SetWindowTextW(pin_hwnd, wide(pin_label(pinned)).as_ptr());
+                    SetWindowTextW(footer_hwnd, wide(footer_hint(pinned)).as_ptr());
+                    SetWindowPos(
+                        window,
+                        if pinned { HWND_TOPMOST } else { HWND_NOTOPMOST },
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
                 CLEAR => {
                     KillTimer(window, TIMER_DEBOUNCE);
                     state.token = state.token.wrapping_add(1);
@@ -944,5 +995,65 @@ impl QuickTranslatePopup {
 impl Drop for QuickTranslatePopup {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pin_labels_and_footer_hints_reflect_state() {
+        assert_eq!(pin_label(false), "📌 置顶");
+        assert_eq!(pin_label(true), "📌 已置顶");
+        assert_eq!(footer_hint(true), "已置顶 · 不自动关闭 · Ctrl+Enter 立即");
+        assert_eq!(footer_hint(false), "停顿 1.5 秒自动翻译 · Ctrl+Enter 立即");
+    }
+
+    #[test]
+    #[ignore = "Creates a native floating window; requires interactive Windows desktop"]
+    fn pinning_prevents_outside_click_close_and_toggles_topmost() {
+        fn pump() {
+            unsafe {
+                let mut msg: MSG = zeroed();
+                while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        }
+        let mut popup = QuickTranslatePopup::default();
+        popup.open(true, |_, _| {}).unwrap();
+        let mut rect: RECT = unsafe { zeroed() };
+        unsafe {
+            GetWindowRect(popup.window, &mut rect);
+            SendMessageW(popup.window, WM_COMMAND, PIN, 0);
+        }
+        pump();
+        unsafe {
+            let ex_style = GetWindowLongPtrW(popup.window, GWL_EXSTYLE) as u32;
+            assert_ne!(ex_style & WS_EX_TOPMOST, 0);
+        }
+        mouse_down(POINT {
+            x: rect.right + 50,
+            y: rect.top + 10,
+        });
+        pump();
+        assert!(popup.current());
+
+        unsafe {
+            SendMessageW(popup.window, WM_COMMAND, PIN, 0);
+        }
+        pump();
+        unsafe {
+            let ex_style = GetWindowLongPtrW(popup.window, GWL_EXSTYLE) as u32;
+            assert_eq!(ex_style & WS_EX_TOPMOST, 0);
+        }
+        mouse_down(POINT {
+            x: rect.right + 50,
+            y: rect.top + 10,
+        });
+        pump();
+        assert!(!popup.current());
     }
 }
