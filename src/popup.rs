@@ -41,6 +41,24 @@ fn native_lines(text: &str) -> String {
 fn rgb(r: u32, g: u32, b: u32) -> u32 {
     r | (g << 8) | (b << 16)
 }
+unsafe fn place_children(items: &[(HWND, i32, i32, i32, i32)]) {
+    let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS;
+    let mut hdwp = BeginDeferWindowPos(items.len() as i32);
+    if !hdwp.is_null() {
+        for &(hwnd, x, y, w, h) in items {
+            hdwp = DeferWindowPos(hdwp, hwnd, null_mut(), x, y, w, h, flags);
+            if hdwp.is_null() {
+                break;
+            }
+        }
+        if !hdwp.is_null() && EndDeferWindowPos(hdwp) != 0 {
+            return;
+        }
+    }
+    for &(hwnd, x, y, w, h) in items {
+        SetWindowPos(hwnd, null_mut(), x, y, w, h, flags);
+    }
+}
 fn inside(rect: &RECT, point: POINT) -> bool {
     point.x >= rect.left && point.x < rect.right && point.y >= rect.top && point.y < rect.bottom
 }
@@ -197,63 +215,65 @@ impl State {
         let h = rect.bottom;
         let p = self.px(18);
         let pin_w = self.px(88);
-        MoveWindow(
-            self.heading,
-            p,
-            p,
-            (w - 2 * p - pin_w - self.px(8)).max(self.px(100)),
-            self.px(24),
-            1,
-        );
-        MoveWindow(self.pin, w - p - pin_w, self.px(14), pin_w, self.px(28), 1);
-        MoveWindow(self.status, p, self.px(46), w - 2 * p, self.px(22), 1);
         let body_top = if GetWindowTextLengthW(self.status) > 0 {
             76
         } else {
             50
         };
-        MoveWindow(
-            self.body,
-            p,
-            self.px(body_top),
-            w - 2 * p,
-            (h - self.px(body_top + 62)).max(self.px(40)),
-            1,
+        let bottom = h - self.px(46);
+        place_children(&[
+            (
+                self.heading,
+                p,
+                p,
+                (w - 2 * p - pin_w - self.px(8)).max(self.px(100)),
+                self.px(24),
+            ),
+            (self.pin, w - p - pin_w, self.px(14), pin_w, self.px(28)),
+            (self.status, p, self.px(46), w - 2 * p, self.px(22)),
+            (
+                self.body,
+                p,
+                self.px(body_top),
+                w - 2 * p,
+                (h - self.px(body_top + 62)).max(self.px(40)),
+            ),
+            (
+                self.speak,
+                w - p - self.px(310),
+                bottom,
+                self.px(96),
+                self.px(30),
+            ),
+            (
+                self.footer,
+                p,
+                bottom,
+                (w - 2 * p - self.px(318)).max(self.px(130)),
+                self.px(30),
+            ),
+            (
+                self.copy,
+                w - p - self.px(204),
+                bottom,
+                self.px(112),
+                self.px(30),
+            ),
+            (
+                self.close,
+                w - p - self.px(80),
+                bottom,
+                self.px(80),
+                self.px(30),
+            ),
+        ]);
+        RedrawWindow(
+            window,
+            null(),
+            null_mut(),
+            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
         );
         PostMessageW(window, UPDATE_SCROLLBAR, 0, 0);
-        let bottom = h - self.px(46);
-        MoveWindow(
-            self.speak,
-            w - p - self.px(310),
-            bottom,
-            self.px(96),
-            self.px(30),
-            1,
-        );
-        MoveWindow(
-            self.footer,
-            p,
-            bottom,
-            (w - 2 * p - self.px(318)).max(self.px(130)),
-            self.px(30),
-            1,
-        );
-        MoveWindow(
-            self.copy,
-            w - p - self.px(204),
-            bottom,
-            self.px(112),
-            self.px(30),
-            1,
-        );
-        MoveWindow(
-            self.close,
-            w - p - self.px(80),
-            bottom,
-            self.px(80),
-            self.px(30),
-            1,
-        );
     }
 }
 impl Drop for State {
@@ -634,6 +654,7 @@ impl TranslationPopup {
             let class = wide("FluentKey.TranslationPopup");
             let module = GetModuleHandleW(null());
             let spec = WNDCLASSW {
+                style: CS_HREDRAW | CS_VREDRAW,
                 lpfnWndProc: Some(window_proc),
                 hInstance: module,
                 lpszClassName: class.as_ptr(),
@@ -672,7 +693,7 @@ impl TranslationPopup {
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                 class.as_ptr(),
                 wide("FluentKey · 中文翻译").as_ptr(),
-                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME,
+                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_CLIPCHILDREN,
                 x,
                 y,
                 width,

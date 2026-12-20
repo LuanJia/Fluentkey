@@ -60,6 +60,24 @@ fn native_lines(text: &str) -> String {
 fn rgb(r: u32, g: u32, b: u32) -> u32 {
     r | (g << 8) | (b << 16)
 }
+unsafe fn place_children(items: &[(HWND, i32, i32, i32, i32)]) {
+    let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS;
+    let mut hdwp = BeginDeferWindowPos(items.len() as i32);
+    if !hdwp.is_null() {
+        for &(hwnd, x, y, w, h) in items {
+            hdwp = DeferWindowPos(hdwp, hwnd, null_mut(), x, y, w, h, flags);
+            if hdwp.is_null() {
+                break;
+            }
+        }
+        if !hdwp.is_null() && EndDeferWindowPos(hdwp) != 0 {
+            return;
+        }
+    }
+    for &(hwnd, x, y, w, h) in items {
+        SetWindowPos(hwnd, null_mut(), x, y, w, h, flags);
+    }
+}
 fn inside(rect: &RECT, point: POINT) -> bool {
     point.x >= rect.left && point.x < rect.right && point.y >= rect.top && point.y < rect.bottom
 }
@@ -229,17 +247,6 @@ impl State {
         let cw = (w - 2 * p).max(self.px(100));
         let pin_w = self.px(88);
 
-        MoveWindow(
-            self.heading,
-            p,
-            self.px(14),
-            (cw - pin_w - self.px(8)).max(self.px(100)),
-            self.px(24),
-            1,
-        );
-        MoveWindow(self.pin, w - p - pin_w, self.px(12), pin_w, self.px(26), 1);
-        MoveWindow(self.status, p, self.px(40), cw, self.px(20), 1);
-
         let input_top = self.px(66);
         let bottom_bar_h = self.px(54);
         let middle_gap = self.px(32);
@@ -247,49 +254,59 @@ impl State {
         let input_h = ((usable_h as f32) * 0.40).round() as i32;
         let output_h = (usable_h - input_h).max(self.px(50));
 
-        MoveWindow(self.input, p, input_top, cw, input_h, 1);
-
         let label_top = input_top + input_h + self.px(8);
-        MoveWindow(self.output_label, p, label_top, cw, self.px(20), 1);
-
         let output_top = label_top + self.px(22);
-        MoveWindow(self.output, p, output_top, cw, output_h, 1);
-
-        PostMessageW(window, UPDATE_SCROLLBAR, 0, 0);
-
         let bottom = h - self.px(42);
-        MoveWindow(
-            self.footer,
-            p,
-            bottom + self.px(5),
-            (w - 2 * p - self.px(292)).max(self.px(80)),
-            self.px(22),
-            1,
+
+        place_children(&[
+            (
+                self.heading,
+                p,
+                self.px(14),
+                (cw - pin_w - self.px(8)).max(self.px(100)),
+                self.px(24),
+            ),
+            (self.pin, w - p - pin_w, self.px(12), pin_w, self.px(26)),
+            (self.status, p, self.px(40), cw, self.px(20)),
+            (self.input, p, input_top, cw, input_h),
+            (self.output_label, p, label_top, cw, self.px(20)),
+            (self.output, p, output_top, cw, output_h),
+            (
+                self.footer,
+                p,
+                bottom + self.px(5),
+                (w - 2 * p - self.px(292)).max(self.px(80)),
+                self.px(22),
+            ),
+            (
+                self.clear,
+                w - p - self.px(282),
+                bottom,
+                self.px(72),
+                self.px(30),
+            ),
+            (
+                self.copy,
+                w - p - self.px(200),
+                bottom,
+                self.px(110),
+                self.px(30),
+            ),
+            (
+                self.close,
+                w - p - self.px(80),
+                bottom,
+                self.px(80),
+                self.px(30),
+            ),
+        ]);
+        RedrawWindow(
+            window,
+            null(),
+            null_mut(),
+            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
         );
-        MoveWindow(
-            self.clear,
-            w - p - self.px(282),
-            bottom,
-            self.px(72),
-            self.px(30),
-            1,
-        );
-        MoveWindow(
-            self.copy,
-            w - p - self.px(200),
-            bottom,
-            self.px(110),
-            self.px(30),
-            1,
-        );
-        MoveWindow(
-            self.close,
-            w - p - self.px(80),
-            bottom,
-            self.px(80),
-            self.px(30),
-            1,
-        );
+        PostMessageW(window, UPDATE_SCROLLBAR, 0, 0);
     }
 }
 
@@ -873,6 +890,7 @@ impl QuickTranslatePopup {
             let class = wide("FluentKey.QuickTranslatePopup");
             let module = GetModuleHandleW(null());
             let spec = WNDCLASSW {
+                style: CS_HREDRAW | CS_VREDRAW,
                 lpfnWndProc: Some(window_proc),
                 hInstance: module,
                 lpszClassName: class.as_ptr(),
@@ -911,7 +929,7 @@ impl QuickTranslatePopup {
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                 class.as_ptr(),
                 wide("FluentKey · 随手翻译").as_ptr(),
-                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME,
+                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_CLIPCHILDREN,
                 x,
                 y,
                 width,
