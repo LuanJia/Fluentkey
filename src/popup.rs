@@ -13,7 +13,7 @@ use windows_sys::Win32::{
     Graphics::{Dwm::DwmSetWindowAttribute, Gdi::*},
     System::LibraryLoader::GetModuleHandleW,
     UI::{
-        Controls::{SetWindowTheme, ShowScrollBar, EM_GETLINECOUNT, EM_GETRECT},
+        Controls::SetWindowTheme,
         HiDpi::{GetDpiForSystem, GetDpiForWindow},
         WindowsAndMessaging::*,
     },
@@ -33,6 +33,7 @@ static AUTO_CLOSE: AtomicBool = AtomicBool::new(true);
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
 }
+#[cfg(test)]
 fn native_lines(text: &str) -> String {
     text.replace("\r\n", "\n")
         .replace('\r', "\n")
@@ -118,10 +119,12 @@ struct State {
     copied_at: Option<Instant>,
     footer: HWND,
     font: HFONT,
+    font_family: String,
+    font_size: u32,
     scale: f32,
 }
 impl State {
-    fn new(token: u64) -> Self {
+    fn new(token: u64, font_family: String, font_size: u32) -> Self {
         Self {
             token,
             owned: false,
@@ -142,6 +145,8 @@ impl State {
             copied_at: None,
             footer: null_mut(),
             font: null_mut(),
+            font_family,
+            font_size,
             scale: 1.0,
         }
     }
@@ -171,7 +176,6 @@ impl State {
                 self.heading,
                 self.pin,
                 self.status,
-                self.body,
                 self.copy,
                 self.close,
                 self.speak,
@@ -188,25 +192,7 @@ impl State {
         }
     }
     unsafe fn update_scrollbar(&self) {
-        // Measure wrapping at the full available width, so a previously visible
-        // scrollbar cannot make itself necessary by narrowing the text area.
-        ShowScrollBar(self.body, SB_VERT, 0);
-        let mut rect: RECT = zeroed();
-        SendMessageW(self.body, EM_GETRECT, 0, &mut rect as *mut _ as isize);
-        let dc = GetDC(self.body);
-        if dc.is_null() {
-            return;
-        }
-        let old = SelectObject(dc, self.font);
-        let mut metrics: TEXTMETRICW = zeroed();
-        let measured = GetTextMetricsW(dc, &mut metrics);
-        SelectObject(dc, old);
-        ReleaseDC(self.body, dc);
-        if measured != 0 {
-            let lines = SendMessageW(self.body, EM_GETLINECOUNT, 0, 0) as i64;
-            let overflow = lines * i64::from(metrics.tmHeight) > i64::from(rect.bottom - rect.top);
-            ShowScrollBar(self.body, SB_VERT, i32::from(overflow));
-        }
+        crate::richedit::update_scrollbar(self.body, self.font);
     }
     unsafe fn layout(&self, window: HWND) {
         let mut rect: RECT = zeroed();
@@ -411,17 +397,14 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
                 0,
                 STATUS_CTRL as usize,
             );
-            state.body = child(
+            state.body = crate::richedit::create_readonly(
                 window,
-                "EDIT",
                 "请稍候…",
-                WS_VSCROLL
-                    | WS_TABSTOP
-                    | ES_MULTILINE as u32
-                    | ES_AUTOVSCROLL as u32
-                    | ES_READONLY as u32
-                    | ES_NOHIDESEL as u32,
                 0,
+                0,
+                rgb(17, 24, 32),
+                &state.font_family,
+                state.font_size as i32,
             );
             state.copy = child(window, "BUTTON", "复制译文", WS_TABSTOP, COPY);
             state.close = child(window, "BUTTON", "关闭", WS_TABSTOP, CLOSE);
@@ -587,9 +570,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
                     }
                 }
                 COPY if !state.text.is_empty() => {
-                    let copied = arboard::Clipboard::new()
-                        .and_then(|mut clipboard| clipboard.set_text(state.text.clone()))
-                        .is_ok();
+                    let copied = crate::platform::copy_markdown_to_clipboard(&state.text).is_ok();
                     if copied {
                         state.copied_at = Some(Instant::now());
                     }
@@ -613,10 +594,16 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
 
 pub struct TranslationPopup {
     window: HWND,
+    font_family: String,
+    font_size: u32,
 }
 impl Default for TranslationPopup {
     fn default() -> Self {
-        Self { window: null_mut() }
+        Self {
+            window: null_mut(),
+            font_family: crate::config::DEFAULT_POPUP_FONT_FAMILY.into(),
+            font_size: crate::config::DEFAULT_POPUP_FONT_SIZE,
+        }
     }
 }
 impl TranslationPopup {
@@ -644,6 +631,40 @@ impl TranslationPopup {
                     (s.footer, s.pinned)
                 };
                 SetWindowTextW(footer, wide(footer_hint(pinned, enabled)).as_ptr());
+            }
+        }
+    }
+    pub fn set_font(&mut self, family: &str, size: u32) {
+        self.font_family = if family.trim().is_empty() {
+            crate::config::DEFAULT_POPUP_FONT_FAMILY.into()
+        } else {
+            family.trim().to_owned()
+        };
+        self.font_size = size.clamp(8, 24);
+        if self.current() {
+            unsafe {
+                let cell =
+                    &*(GetWindowLongPtrW(self.window, GWLP_USERDATA) as *const RefCell<State>);
+                let (body, text, is_err, fam, sz) = {
+                    let mut s = cell.borrow_mut();
+                    s.font_family = self.font_family.clone();
+                    s.font_size = self.font_size;
+                    (
+                        s.body,
+                        s.text.clone(),
+                        s.status_error,
+                        s.font_family.clone(),
+                        s.font_size as i32,
+                    )
+                };
+                if !text.is_empty() {
+                    if is_err {
+                        crate::richedit::set_plain_text(body, &text, &fam, sz);
+                    } else {
+                        crate::richedit::set_markdown(body, &text, &fam, sz);
+                    }
+                    PostMessageW(self.window, UPDATE_SCROLLBAR, 0, 0);
+                }
             }
         }
     }
@@ -687,7 +708,11 @@ impl TranslationPopup {
             let height = height.min(work.bottom - work.top);
             let x = (point.x + 16).clamp(work.left, (work.right - width).max(work.left));
             let y = (point.y + 20).clamp(work.top, (work.bottom - height).max(work.top));
-            let mut state = Box::new(RefCell::new(State::new(token)));
+            let mut state = Box::new(RefCell::new(State::new(
+                token,
+                self.font_family.clone(),
+                self.font_size,
+            )));
             let pointer = &mut *state as *mut RefCell<State>;
             let window = CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
@@ -763,10 +788,20 @@ impl TranslationPopup {
                 }
             };
             state.status_error = is_err;
-            let (body_window, status_window, copy, enabled) =
-                (state.body, state.status, state.copy, !state.text.is_empty());
+            let (body_window, status_window, copy, enabled, fam, sz) = (
+                state.body,
+                state.status,
+                state.copy,
+                !state.text.is_empty(),
+                state.font_family.clone(),
+                state.font_size as i32,
+            );
             drop(state);
-            SetWindowTextW(body_window, wide(&native_lines(body)).as_ptr());
+            if is_err {
+                crate::richedit::set_plain_text(body_window, body, &fam, sz);
+            } else {
+                crate::richedit::set_markdown(body_window, body, &fam, sz);
+            }
             SetWindowTextW(status_window, wide(status).as_ptr());
             ShowWindow(
                 status_window,

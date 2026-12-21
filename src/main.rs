@@ -3,9 +3,11 @@ mod api;
 mod autostart;
 mod config;
 mod hotkeys;
+mod markdown;
 mod platform;
 mod popup;
 mod quick_popup;
+mod richedit;
 mod speech;
 
 use anyhow::{ensure, Context, Result};
@@ -251,6 +253,7 @@ struct App {
     actions: mpsc::Receiver<Action>,
     activity: platform::ActivityMonitor,
     config_notice: Option<String>,
+    installed_fonts: Vec<String>,
 }
 impl App {
     fn new(
@@ -362,6 +365,11 @@ impl App {
         EVENTS
             .set((sender, wake))
             .map_err(|_| anyhow::anyhow!("后台事件通道已初始化"))?;
+        let mut popup = popup::TranslationPopup::default();
+        popup.set_font(&saved.popup_font_family, saved.popup_font_size);
+        let mut quick_popup = quick_popup::QuickTranslatePopup::default();
+        quick_popup.set_font(&saved.popup_font_family, saved.popup_font_size);
+        let installed_fonts = platform::installed_fonts();
         Ok(Self {
             draft: saved.clone(),
             saved,
@@ -374,8 +382,8 @@ impl App {
             translation_result: String::new(),
             translation_source: String::new(),
             pending_translation_source: String::new(),
-            popup: popup::TranslationPopup::default(),
-            quick_popup: quick_popup::QuickTranslatePopup::default(),
+            popup,
+            quick_popup,
             popup_started: false,
             request: 0,
             tray,
@@ -403,6 +411,7 @@ impl App {
             actions,
             activity,
             config_notice,
+            installed_fonts,
         })
     }
     fn set_tray_icon(&self, state: TrayState) {
@@ -462,8 +471,12 @@ impl App {
         }
         self.hotkeys = hotkeys;
         self.popup.set_auto_close(self.draft.translation_auto_close);
+        self.popup
+            .set_font(&self.draft.popup_font_family, self.draft.popup_font_size);
         self.quick_popup
             .set_auto_close(self.draft.translation_auto_close);
+        self.quick_popup
+            .set_font(&self.draft.popup_font_family, self.draft.popup_font_size);
         self.saved = self.draft.clone();
         self.saved_key = self.key.trim().to_owned();
         self.config_notice = None;
@@ -1036,6 +1049,27 @@ impl eframe::App for App {
                                     &mut self.draft.translation_auto_close,
                                     "点击悬浮窗外的其他位置时自动关闭",
                                 );
+                                ui.horizontal(|ui| {
+                                    ui.label("弹窗字体");
+                                    egui::ComboBox::from_id_salt("popup_font_family")
+                                        .width(210.)
+                                        .selected_text(&self.draft.popup_font_family)
+                                        .show_ui(ui, |ui| {
+                                            for font in &self.installed_fonts {
+                                                ui.selectable_value(
+                                                    &mut self.draft.popup_font_family,
+                                                    font.clone(),
+                                                    font,
+                                                );
+                                            }
+                                        });
+                                    ui.label("字号");
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.draft.popup_font_size)
+                                            .range(8..=24)
+                                            .suffix(" pt"),
+                                    );
+                                });
                                 ui.label(
                                     RichText::new("示例：Alt+KeyF、Control+Shift+KeyE。也可点击“录制”直接按下组合键。")
                                         .size(12.)

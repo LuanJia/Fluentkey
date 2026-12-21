@@ -45,6 +45,8 @@ const IME_STATE: u32 = WM_APP + 45;
 const WM_IME_STARTCOMPOSITION_MSG: u32 = 0x010D;
 const WM_IME_ENDCOMPOSITION_MSG: u32 = 0x010E;
 const WM_IME_COMPOSITION_MSG: u32 = 0x010F;
+const WM_PASTE_MSG: u32 = 0x0302;
+const EM_REPLACESEL_MSG: u32 = 0x00C2;
 
 static ACTIVE_WINDOW: AtomicIsize = AtomicIsize::new(0);
 static AUTO_CLOSE: AtomicBool = AtomicBool::new(true);
@@ -146,11 +148,14 @@ struct State {
     ime_composing: bool,
     copied_at: Option<Instant>,
     font: HFONT,
+    input_font: HFONT,
+    font_family: String,
+    font_size: u32,
     scale: f32,
 }
 
 impl State {
-    fn new(on_translate: TranslateCallback) -> Self {
+    fn new(on_translate: TranslateCallback, font_family: String, font_size: u32) -> Self {
         Self {
             token: 0,
             owned: false,
@@ -172,6 +177,9 @@ impl State {
             ime_composing: false,
             copied_at: None,
             font: null_mut(),
+            input_font: null_mut(),
+            font_family,
+            font_size,
             scale: 1.0,
         }
     }
@@ -201,9 +209,7 @@ impl State {
                 self.heading,
                 self.pin,
                 self.status,
-                self.input,
                 self.output_label,
-                self.output,
                 self.clear,
                 self.copy,
                 self.close,
@@ -218,8 +224,42 @@ impl State {
             }
             self.font = font;
         }
+        self.apply_input_font();
+    }
+    unsafe fn apply_input_font(&mut self) {
+        let height = -((self.font_size.clamp(8, 24) as f32) * (96.0 / 72.0) * self.scale).round()
+            as i32;
+        let input_font = CreateFontW(
+            height,
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            OUT_DEFAULT_PRECIS as u32,
+            CLIP_DEFAULT_PRECIS as u32,
+            CLEARTYPE_QUALITY as u32,
+            DEFAULT_PITCH as u32,
+            wide(&self.font_family).as_ptr(),
+        );
+        if !input_font.is_null() {
+            if !self.input.is_null() {
+                SendMessageW(self.input, WM_SETFONT, input_font as usize, 1);
+            }
+            if !self.input_font.is_null() {
+                DeleteObject(self.input_font);
+            }
+            self.input_font = input_font;
+        }
     }
     unsafe fn update_scrollbar(&self, edit: HWND) {
+        if edit == self.output {
+            crate::richedit::update_scrollbar(edit, self.font);
+            return;
+        }
         ShowScrollBar(edit, SB_VERT, 0);
         let mut rect: RECT = zeroed();
         SendMessageW(edit, EM_GETRECT, 0, &mut rect as *mut _ as isize);
@@ -227,7 +267,12 @@ impl State {
         if dc.is_null() {
             return;
         }
-        let old = SelectObject(dc, self.font);
+        let measure_font = if !self.input_font.is_null() {
+            self.input_font
+        } else {
+            self.font
+        };
+        let old = SelectObject(dc, measure_font);
         let mut metrics: TEXTMETRICW = zeroed();
         let measured = GetTextMetricsW(dc, &mut metrics);
         SelectObject(dc, old);
@@ -316,6 +361,9 @@ impl Drop for State {
             if !self.font.is_null() {
                 DeleteObject(self.font);
             }
+            if !self.input_font.is_null() {
+                DeleteObject(self.input_font);
+            }
         }
     }
 }
@@ -337,6 +385,39 @@ unsafe fn child(parent: HWND, class: &str, text: &str, style: u32, id: usize) ->
     )
 }
 
+thread_local! {
+    static ORIGINAL_OUTPUT_PROC: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
+unsafe extern "system" fn output_subclass_proc(
+    hwnd: HWND,
+    message: u32,
+    w: WPARAM,
+    l: LPARAM,
+) -> LRESULT {
+    if message == WM_KEYDOWN && w == VK_ESCAPE as usize {
+        PostMessageW(GetParent(hwnd), WM_CLOSE, 0, 0);
+        return 0;
+    }
+    let orig = ORIGINAL_OUTPUT_PROC.with(|c| c.get());
+    if orig != 0 {
+        let proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
+            std::mem::transmute(orig);
+        CallWindowProcW(Some(proc), hwnd, message, w, l)
+    } else {
+        DefWindowProcW(hwnd, message, w, l)
+    }
+}
+
+unsafe fn install_output_subclass(output: HWND) {
+    let prev = SetWindowLongPtrW(
+        output,
+        GWLP_WNDPROC,
+        output_subclass_proc as *const () as isize,
+    );
+    ORIGINAL_OUTPUT_PROC.with(|c| c.set(prev));
+}
+
 unsafe extern "system" fn edit_subclass_proc(
     hwnd: HWND,
     message: u32,
@@ -353,6 +434,13 @@ unsafe extern "system" fn edit_subclass_proc(
             }
             WM_IME_COMPOSITION_MSG => {
                 PostMessageW(GetParent(hwnd), RESET_DEBOUNCE, 0, 0);
+            }
+            WM_PASTE_MSG => {
+                if let Some(md) = crate::platform::read_clipboard_markdown() {
+                    let text = wide(&native_lines(&md));
+                    SendMessageW(hwnd, EM_REPLACESEL_MSG, 1, text.as_ptr() as isize);
+                    return 0;
+                }
             }
             _ => {}
         }
@@ -408,7 +496,12 @@ unsafe fn trigger_translation(window: HWND, cell: &RefCell<State>, force: bool) 
             status_hwnd,
             wide("输入外语译为中文 · 含中文译为英文").as_ptr(),
         );
-        SetWindowTextW(output_hwnd, wide("").as_ptr());
+        crate::richedit::set_plain_text(
+            output_hwnd,
+            "",
+            crate::config::DEFAULT_POPUP_FONT_FAMILY,
+            crate::config::DEFAULT_POPUP_FONT_SIZE as i32,
+        );
         EnableWindow(copy_hwnd, 0);
         return;
     }
@@ -591,18 +684,14 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
                 0,
                 OUTPUT_LABEL as usize,
             );
-            state.output = child(
+            state.output = crate::richedit::create_readonly(
                 window,
-                "EDIT",
                 "",
-                WS_BORDER
-                    | WS_VSCROLL
-                    | WS_TABSTOP
-                    | ES_MULTILINE as u32
-                    | ES_AUTOVSCROLL as u32
-                    | ES_READONLY as u32
-                    | ES_NOHIDESEL as u32,
+                WS_BORDER,
                 OUTPUT_EDIT as usize,
+                rgb(13, 20, 28),
+                &state.font_family,
+                state.font_size as i32,
             );
             state.clear = child(window, "BUTTON", "清空", WS_TABSTOP, CLEAR);
             state.copy = child(window, "BUTTON", "复制译文", WS_TABSTOP, COPY);
@@ -632,7 +721,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
                 return -1;
             }
             install_edit_subclass(state.input);
-            install_edit_subclass(state.output);
+            install_output_subclass(state.output);
             EnableWindow(state.copy, 0);
             SetTimer(window, TIMER_UI, 100, None);
             state.font(window);
@@ -759,7 +848,12 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
                         status_hwnd,
                         wide("输入外语译为中文 · 含中文译为英文").as_ptr(),
                     );
-                    SetWindowTextW(output_hwnd, wide("").as_ptr());
+                    crate::richedit::set_plain_text(
+                        output_hwnd,
+                        "",
+                        crate::config::DEFAULT_POPUP_FONT_FAMILY,
+                        crate::config::DEFAULT_POPUP_FONT_SIZE as i32,
+                    );
                     EnableWindow(copy_hwnd, 0);
                 } else {
                     let dir = if crate::api::contains_chinese(trimmed) {
@@ -809,7 +903,12 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
                         (state.input, state.output, state.status, state.copy);
                     drop(state);
                     SetWindowTextW(input_hwnd, wide("").as_ptr());
-                    SetWindowTextW(output_hwnd, wide("").as_ptr());
+                    crate::richedit::set_plain_text(
+                        output_hwnd,
+                        "",
+                        crate::config::DEFAULT_POPUP_FONT_FAMILY,
+                        crate::config::DEFAULT_POPUP_FONT_SIZE as i32,
+                    );
                     SetWindowTextW(
                         status_hwnd,
                         wide("输入外语译为中文 · 含中文译为英文").as_ptr(),
@@ -818,9 +917,8 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
                     SetFocus(input_hwnd);
                 }
                 COPY if !state.output_text.is_empty() => {
-                    let copied = arboard::Clipboard::new()
-                        .and_then(|mut clipboard| clipboard.set_text(state.output_text.clone()))
-                        .is_ok();
+                    let copied =
+                        crate::platform::copy_markdown_to_clipboard(&state.output_text).is_ok();
                     if copied {
                         state.copied_at = Some(Instant::now());
                     }
@@ -844,11 +942,17 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
 
 pub struct QuickTranslatePopup {
     window: HWND,
+    font_family: String,
+    font_size: u32,
 }
 
 impl Default for QuickTranslatePopup {
     fn default() -> Self {
-        Self { window: null_mut() }
+        Self {
+            window: null_mut(),
+            font_family: crate::config::DEFAULT_POPUP_FONT_FAMILY.into(),
+            font_size: crate::config::DEFAULT_POPUP_FONT_SIZE,
+        }
     }
 }
 
@@ -868,6 +972,41 @@ impl QuickTranslatePopup {
     }
     pub fn set_auto_close(&mut self, enabled: bool) {
         AUTO_CLOSE.store(enabled, Ordering::SeqCst);
+    }
+    pub fn set_font(&mut self, family: &str, size: u32) {
+        self.font_family = if family.trim().is_empty() {
+            crate::config::DEFAULT_POPUP_FONT_FAMILY.into()
+        } else {
+            family.trim().to_owned()
+        };
+        self.font_size = size.clamp(8, 24);
+        if self.current() {
+            unsafe {
+                let cell =
+                    &*(GetWindowLongPtrW(self.window, GWLP_USERDATA) as *const RefCell<State>);
+                let (output, text, is_err, fam, sz) = {
+                    let mut s = cell.borrow_mut();
+                    s.font_family = self.font_family.clone();
+                    s.font_size = self.font_size;
+                    s.apply_input_font();
+                    (
+                        s.output,
+                        s.output_text.clone(),
+                        s.status_error,
+                        s.font_family.clone(),
+                        s.font_size as i32,
+                    )
+                };
+                if !text.is_empty() {
+                    if is_err {
+                        crate::richedit::set_plain_text(output, &text, &fam, sz);
+                    } else {
+                        crate::richedit::set_markdown(output, &text, &fam, sz);
+                    }
+                }
+                PostMessageW(self.window, UPDATE_SCROLLBAR, 0, 0);
+            }
+        }
     }
     pub fn open(
         &mut self,
@@ -923,7 +1062,11 @@ impl QuickTranslatePopup {
             let height = height.min(work.bottom - work.top);
             let x = work.left + ((work.right - work.left - width) / 2).max(0);
             let y = work.top + ((work.bottom - work.top - height) / 2).max(0);
-            let mut state = Box::new(RefCell::new(State::new(Rc::new(on_translate))));
+            let mut state = Box::new(RefCell::new(State::new(
+                Rc::new(on_translate),
+                self.font_family.clone(),
+                self.font_size,
+            )));
             let pointer = &mut *state as *mut RefCell<State>;
             let window = CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
@@ -993,14 +1136,20 @@ impl QuickTranslatePopup {
                 }
             };
             state.status_error = is_err;
-            let (output_hwnd, status_hwnd, copy_hwnd, enabled) = (
+            let (output_hwnd, status_hwnd, copy_hwnd, enabled, fam, sz) = (
                 state.output,
                 state.status,
                 state.copy,
                 !state.output_text.is_empty(),
+                state.font_family.clone(),
+                state.font_size as i32,
             );
             drop(state);
-            SetWindowTextW(output_hwnd, wide(&native_lines(body)).as_ptr());
+            if is_err {
+                crate::richedit::set_plain_text(output_hwnd, body, &fam, sz);
+            } else {
+                crate::richedit::set_markdown(output_hwnd, body, &fam, sz);
+            }
             SetWindowTextW(status_hwnd, wide(status).as_ptr());
             InvalidateRect(status_hwnd, null(), 1);
             PostMessageW(self.window, UPDATE_SCROLLBAR, 0, 0);

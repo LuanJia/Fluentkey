@@ -492,6 +492,181 @@ pub fn capture(target: Target, max_chars: usize) -> Result<(Target, String)> {
     ensure!(target.focus != 0, "请将光标放在可编辑输入框中");
     capture_text(target, max_chars, true)
 }
+const CF_UNICODETEXT_FMT: u32 = 13;
+
+fn html_clipboard_format() -> u32 {
+    static FORMAT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *FORMAT.get_or_init(|| unsafe {
+        let name: Vec<u16> = "HTML Format\0".encode_utf16().collect();
+        RegisterClipboardFormatW(name.as_ptr())
+    })
+}
+
+fn read_clipboard_html() -> Option<String> {
+    let format = html_clipboard_format();
+    if format == 0 {
+        return None;
+    }
+    let _guard = open(null_mut()).ok()?;
+    unsafe {
+        if IsClipboardFormatAvailable(format) == 0 {
+            return None;
+        }
+        let handle = GetClipboardData(format);
+        if handle.is_null() {
+            return None;
+        }
+        let size = GlobalSize(handle);
+        if size == 0 {
+            return None;
+        }
+        let locked = GlobalLock(handle) as *const u8;
+        if locked.is_null() {
+            return None;
+        }
+        let slice = std::slice::from_raw_parts(locked, size);
+        let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+        let html = String::from_utf8_lossy(&slice[..end]).into_owned();
+        GlobalUnlock(handle);
+        Some(html)
+    }
+}
+
+/// Enumerate installed Windows font families (excluding vertical `@` fonts),
+/// placing common Chinese/English UI & monospace fonts first, followed by
+/// remaining fonts in alphabetical order.
+pub fn installed_fonts() -> Vec<String> {
+    use std::collections::BTreeSet;
+    use windows_sys::Win32::Graphics::Gdi::{
+        EnumFontFamiliesExW, GetDC, ReleaseDC, DEFAULT_CHARSET, LOGFONTW, TEXTMETRICW,
+    };
+
+    unsafe extern "system" fn enum_proc(
+        lf: *const LOGFONTW,
+        _tm: *const TEXTMETRICW,
+        _font_type: u32,
+        lparam: LPARAM,
+    ) -> i32 {
+        if !lf.is_null() && lparam != 0 {
+            let set = &mut *(lparam as *mut BTreeSet<String>);
+            let face = &(*lf).lfFaceName;
+            let len = face.iter().position(|&c| c == 0).unwrap_or(face.len());
+            if len > 0 {
+                let name = String::from_utf16_lossy(&face[..len]);
+                let trimmed = name.trim();
+                if !trimmed.is_empty() && !trimmed.starts_with('@') {
+                    set.insert(trimmed.to_owned());
+                }
+            }
+        }
+        1
+    }
+
+    let mut found = BTreeSet::<String>::new();
+    unsafe {
+        let dc = GetDC(null_mut());
+        if !dc.is_null() {
+            let mut lf: LOGFONTW = zeroed();
+            lf.lfCharSet = DEFAULT_CHARSET as u8;
+            EnumFontFamiliesExW(
+                dc,
+                &lf,
+                Some(enum_proc),
+                &mut found as *mut BTreeSet<String> as LPARAM,
+                0,
+            );
+            ReleaseDC(null_mut(), dc);
+        }
+    }
+
+    const PREFERRED: &[&str] = &[
+        "Microsoft YaHei UI",
+        "Microsoft YaHei",
+        "Segoe UI",
+        "Sarasa UI SC",
+        "PingFang SC",
+        "Noto Sans SC",
+        "Source Han Sans SC",
+        "DengXian",
+        "SimHei",
+        "SimSun",
+        "Consolas",
+        "Cascadia Mono",
+        "JetBrains Mono",
+    ];
+
+    let mut result = Vec::with_capacity(found.len().max(1));
+    for &pref in PREFERRED {
+        if let Some(exact) = found
+            .iter()
+            .find(|name| name.eq_ignore_ascii_case(pref))
+            .cloned()
+        {
+            found.remove(&exact);
+            result.push(exact);
+        }
+    }
+    result.extend(found);
+    if result.is_empty() {
+        result.push(crate::config::DEFAULT_POPUP_FONT_FAMILY.to_owned());
+    }
+    result
+}
+
+/// Read `HTML Format` from the clipboard and convert it to Markdown if it has rich formatting.
+pub fn read_clipboard_markdown() -> Option<String> {
+    read_clipboard_html().and_then(|html| crate::markdown::cf_html_to_markdown(&html))
+}
+
+/// Write both plain Unicode text and `HTML Format` (rendered from Markdown) to the clipboard
+/// so pasting into Slack, Teams, Notion, or Word preserves formatting while plain-text apps
+/// receive the Markdown text.
+pub fn copy_markdown_to_clipboard(markdown: &str) -> Result<()> {
+    let html_fragment = crate::markdown::markdown_to_html_fragment(markdown);
+    let cf_html = crate::markdown::build_cf_html(&html_fragment);
+    let utf16: Vec<u16> = markdown.encode_utf16().chain(Some(0)).collect();
+    let html_format = html_clipboard_format();
+
+    let _guard = open(null_mut())?;
+    unsafe {
+        ensure!(EmptyClipboard() != 0, "无法清空剪贴板");
+
+        // 1. CF_UNICODETEXT
+        let text_bytes = utf16.len() * std::mem::size_of::<u16>();
+        let text_handle = GlobalAlloc(GMEM_MOVEABLE, text_bytes);
+        ensure!(!text_handle.is_null(), "无法分配剪贴板文本内存");
+        let text_dst = GlobalLock(text_handle) as *mut u16;
+        if text_dst.is_null() {
+            GlobalFree(text_handle);
+            bail!("无法锁定剪贴板文本内存");
+        }
+        std::ptr::copy_nonoverlapping(utf16.as_ptr(), text_dst, utf16.len());
+        GlobalUnlock(text_handle);
+        if SetClipboardData(CF_UNICODETEXT_FMT, text_handle).is_null() {
+            GlobalFree(text_handle);
+            bail!("无法写入剪贴板文本");
+        }
+
+        // 2. HTML Format (best-effort alongside Unicode text)
+        if html_format != 0 && !cf_html.is_empty() {
+            let html_handle = GlobalAlloc(GMEM_MOVEABLE, cf_html.len());
+            if !html_handle.is_null() {
+                let html_dst = GlobalLock(html_handle) as *mut u8;
+                if !html_dst.is_null() {
+                    std::ptr::copy_nonoverlapping(cf_html.as_ptr(), html_dst, cf_html.len());
+                    GlobalUnlock(html_handle);
+                    if SetClipboardData(html_format, html_handle).is_null() {
+                        GlobalFree(html_handle);
+                    }
+                } else {
+                    GlobalFree(html_handle);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Copy only the existing selection. Never inject Ctrl+A or Ctrl+V here.
 pub fn capture_selection(target: Target, max_chars: usize) -> Result<String> {
     Ok(capture_text(target, max_chars, false)?.1)
@@ -523,10 +698,19 @@ fn capture_text(target: Target, max_chars: usize, select_all: bool) -> Result<(T
     let text = loop {
         ensure!(target.untouched(), "读取期间检测到输入或焦点变化，请重试");
         if unsafe { GetClipboardSequenceNumber() } != marker_sequence {
-            if let Ok(text) = clipboard.get_text() {
-                if text != marker {
+            if let Ok(plain) = clipboard.get_text() {
+                if plain != marker {
                     snapshot.claim();
-                    break text;
+                    // For selection translation, preserve rich formatting (e.g. Slack bold/lists)
+                    // by converting CF_HTML to Markdown when present.
+                    let captured = if !select_all {
+                        read_clipboard_html()
+                            .and_then(|html| crate::markdown::cf_html_to_markdown(&html))
+                            .unwrap_or(plain)
+                    } else {
+                        plain
+                    };
+                    break captured;
                 }
             }
         }
@@ -936,5 +1120,11 @@ mod tests {
         assert!(!is_blocking_release_key(0x15)); // VK_KANA / IME
         assert!(!is_blocking_release_key(0xE7)); // VK_PACKET
         assert!(!is_blocking_release_key(0xFF));
+    }
+    #[test]
+    fn installed_fonts_returns_non_empty_list_without_vertical_fonts() {
+        let fonts = installed_fonts();
+        assert!(!fonts.is_empty());
+        assert!(fonts.iter().all(|f| !f.is_empty() && !f.starts_with('@')));
     }
 }
