@@ -1,10 +1,11 @@
 # FluentKey · 随手写，自然说
 
-一个用 Rust 编写的 Windows 托盘工具，提供三项日常写作与阅读翻译能力：
+一个用 Rust 编写的 Windows 托盘工具，常驻闲置 0% CPU 占用，提供四项日常写作、阅读翻译与语音输入能力：
 
 - **英文润色（默认 Alt+F）**：将光标放在输入框，按 **Alt+F**，自动复制整个输入框的文字，调用 OpenAI 兼容的 Chat Completions API，再将自然、简洁的美式英文粘贴回原位置。不会按 Enter，也不会发送聊天消息。
 - **选区译为中文（默认 Alt+D）**：在聊天记录、网页或其他可复制文本中选中英文，按 **Alt+D**。程序只复制当前选区，在独立原生悬浮窗中以简体中文显示，支持保留 Markdown 富文本格式渲染、单词美式 IPA 音标、一键带格式复制、图钉置顶、本地英文朗读和点击窗外关闭，不修改原文。
 - **随手翻译（默认 Alt+C）**：任意界面唤起双框独立弹窗，自动识别语种（含中文译为英文，外语译为中文），停顿 1.5 秒自动翻译或按 `Ctrl+Enter` 立即翻译，支持粘贴富文本自动转 Markdown、富文本渲染与带格式复制。
+- **语音输入（默认按住 右 Ctrl）**：按住触发键直接说话，松开即通过 **DeepSeek 语音识别（`POST /v1/tools/asr`）** 或 OpenAI 兼容 `/v1/audio/transcriptions` 接口转写为文字并插入当前光标处，同时在屏幕底部显示非抢焦点的轻量波形胶囊 HUD，并保留原剪贴板。
 
 ## 先看设计
 
@@ -60,6 +61,19 @@ cargo run --release
 - 向输入框粘贴 Slack/网页富文本时自动转为 Markdown；输出区以原生 RichEdit 渲染 Markdown，点击 **复制译文** 同时写入 Markdown 纯文本与 `HTML Format`。
 - 支持右上角 **📌 置顶**、清空、拖动缩放及 `Esc` 关闭。
 
+## 语音输入（默认按住 右 Ctrl）
+
+在任意输入框（包括聊天软件、浏览器、编辑器以及随手翻译弹窗）中，**按住右 Ctrl** 开始说话，**松开右 Ctrl** 即自动转写并插入到当前光标位置：
+
+- **原生高效监听与防误触**：基于 Windows Raw Input 精准区分右 Ctrl 与左 Ctrl，无全局低级键盘钩子开销；短按（< 250ms）自动忽略，按住期间若同时按下其他键（如 `右 Ctrl + C`）或按 `Esc` 会立即取消录音，不影响组合键使用。
+- **底部轻量胶囊 HUD**：录音时在屏幕底部居中显示非抢焦点的深色圆角胶囊，展示实时 5 柱音量波形、计时与取消提示；识别中显示加载状态，完成或出错时短暂提示后自动隐藏。
+- **本地 16kHz PCM WAV 录音**：直接使用 Windows 原生 WinMM（`waveIn`）采集 16kHz / 16-bit 单声道 PCM WAV，最长 118 秒（约 3.6 MiB，安全低于 DeepSeek 120 秒 / 8 MiB 上限），录音结束立即释放麦克风句柄，不保存本地音频文件。
+- **灵活的语音识别服务商配置**：在设置窗口的 **「语音输入」** 页支持：
+  - **复用翻译服务商和 API Key**：主配置为 DeepSeek（`https://api.deepseek.com/v1`）时开箱即用，自动请求 `POST /v1/tools/asr` 并自动识别中/英/日/韩等 20+ 语种。
+  - **使用单独的语音识别服务商和 API Key**：内置 **DeepSeek ASR**、**OpenAI Whisper**、**Groq Whisper**、**SiliconFlow SenseVoice** 预设；独立 API Key 同样存于 Windows 凭据管理器（`FluentKey / asr-api-key`）。
+  - 提供 **「测试语音识别接口」**（发送 0.3 秒静音 WAV 验证地址与 Key）及可自定义触发键（右 Ctrl / 右 Alt / 右 Shift / CapsLock / F8–F12）。
+- **无损插入与内存记录**：通过剪贴板粘贴到当前光标处（不执行 Ctrl+A）并在粘贴后恢复原剪贴板；若识别期间切换了焦点，识别结果保留在「语音输入」页的最近记录中可随时复制，退出即清除。
+
 ## 弹窗字体与字号
 
 在“连接与快捷键”页可设置 **弹窗字体** 与 **字号（8–24 pt）**：
@@ -83,7 +97,9 @@ Slack 等 Electron 编辑器可直接在输入框按 Alt+F，无须先 Ctrl+A；
 
 ## 数据和凭据
 
-API Key 保存在 **Windows 凭据管理器**中，服务名 `FluentKey`、账号 `api-key`。其他设置写入 Windows 用户配置目录，实际路径由 `directories::ProjectDirs` 确定，通常为 `%APPDATA%\FluentKey\config\config.json`。Key 不写入该 JSON。
+API Key 保存在 **Windows 凭据管理器**中，服务名 `FluentKey`、账号 `api-key`（若为语音输入配置了独立服务商，其 Key 保存在 `FluentKey` / `asr-api-key`）。其他设置写入 Windows 用户配置目录，实际路径由 `directories::ProjectDirs` 确定，通常为 `%APPDATA%\FluentKey\config\config.json`。Key 均不写入该 JSON。
+
+设置窗口与全局输入钩子均按需创建并在关闭/闲置时彻底销毁，常驻托盘时保持纯 Win32 消息循环（0% CPU 占用）。
 
 配置写入先刷新临时文件到磁盘再替换，并保留上一份有效 `config.json.bak`。主配置缺失或无法读取时尝试备份，设置页会持续显示恢复提示。两个文件都无法读取时明确显示错误及配置路径。`examples/config_diagnostic.rs` 是只读诊断工具，只输出路径和字段是否存在，不输出 Key 或字段值。
 
