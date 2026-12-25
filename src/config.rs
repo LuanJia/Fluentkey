@@ -14,6 +14,28 @@ pub const TRANSLATION_PROMPT: &str = "将用户提供的英文准确、自然地
 
 pub const DEFAULT_POPUP_FONT_FAMILY: &str = "Microsoft YaHei UI";
 pub const DEFAULT_POPUP_FONT_SIZE: u32 = 10;
+pub const DEFAULT_VOICE_HOTKEY: &str = "RightCtrl";
+pub const DEFAULT_ASR_BASE_URL: &str = "https://api.deepseek.com/v1";
+
+pub const VOICE_HOTKEY_OPTIONS: &[(&str, &str)] = &[
+    ("RightCtrl", "右 Ctrl"),
+    ("RightAlt", "右 Alt"),
+    ("RightShift", "右 Shift"),
+    ("CapsLock", "CapsLock"),
+    ("F8", "F8"),
+    ("F9", "F9"),
+    ("F10", "F10"),
+    ("F11", "F11"),
+    ("F12", "F12"),
+];
+
+pub fn voice_hotkey_label(code: &str) -> &str {
+    VOICE_HOTKEY_OPTIONS
+        .iter()
+        .find(|(id, _)| *id == code)
+        .map(|(_, label)| *label)
+        .unwrap_or(code)
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -33,6 +55,11 @@ pub struct Config {
     pub quick_translate_hotkey: String,
     pub popup_font_family: String,
     pub popup_font_size: u32,
+    pub voice_enabled: bool,
+    pub voice_hotkey: String,
+    pub asr_use_same_provider: bool,
+    pub asr_base_url: String,
+    pub asr_model: String,
 }
 fn deserialize_translation_prompt<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -63,6 +90,11 @@ impl Default for Config {
             quick_translate_hotkey: "Alt+KeyC".into(),
             popup_font_family: DEFAULT_POPUP_FONT_FAMILY.into(),
             popup_font_size: DEFAULT_POPUP_FONT_SIZE,
+            voice_enabled: true,
+            voice_hotkey: DEFAULT_VOICE_HOTKEY.into(),
+            asr_use_same_provider: true,
+            asr_base_url: DEFAULT_ASR_BASE_URL.into(),
+            asr_model: String::new(),
         }
     }
 }
@@ -114,18 +146,7 @@ impl Config {
         }
     }
     pub fn endpoint(&self) -> Result<String> {
-        let mut url = reqwest::Url::parse(self.base_url.trim()).context("Base URL 格式不正确")?;
-        if !url.username().is_empty()
-            || url.password().is_some()
-            || url.query().is_some()
-            || url.fragment().is_some()
-        {
-            bail!("Base URL 不应包含凭据、查询或锚点");
-        }
-        let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
-        if url.scheme() != "https" && !(url.scheme() == "http" && local) {
-            bail!("远程 API 必须使用 HTTPS；本机可使用 HTTP");
-        }
+        let mut url = validate_base_url(&self.base_url, "Base URL")?;
         let path = url.path().trim_end_matches('/');
         let path = if path.ends_with("/chat/completions") {
             path.to_owned()
@@ -134,6 +155,65 @@ impl Config {
         };
         url.set_path(&path);
         Ok(url.into())
+    }
+    /// Resolve the ASR endpoint and whether to include the `model` multipart form field.
+    /// DeepSeek's `POST /v1/tools/asr` accepts only `file`; OpenAI-compatible
+    /// `/v1/audio/transcriptions` accepts `file` + `model`.
+    pub fn asr_endpoint(&self) -> Result<(String, bool)> {
+        let raw = if self.asr_use_same_provider {
+            &self.base_url
+        } else {
+            &self.asr_base_url
+        };
+        let label = if self.asr_use_same_provider {
+            "Base URL"
+        } else {
+            "语音识别 Base URL"
+        };
+        let mut url = validate_base_url(raw, label)?;
+        let model = self.asr_model.trim();
+        let raw_path = url.path().trim_end_matches('/').to_owned();
+        if raw_path.ends_with("/tools/asr") {
+            url.set_path(&raw_path);
+            return Ok((url.into(), false));
+        }
+        if raw_path.ends_with("/audio/transcriptions") {
+            url.set_path(&raw_path);
+            return Ok((url.into(), !model.is_empty()));
+        }
+        // When reusing a chat provider whose URL already includes `/chat/completions`,
+        // strip that suffix before building the ASR endpoint path.
+        let base_path = raw_path
+            .strip_suffix("/chat/completions")
+            .unwrap_or(&raw_path)
+            .trim_end_matches('/');
+        let is_deepseek = url.host_str() == Some("api.deepseek.com");
+        if is_deepseek || model.is_empty() {
+            url.set_path(&format!("{base_path}/tools/asr"));
+            Ok((url.into(), false))
+        } else {
+            url.set_path(&format!("{base_path}/audio/transcriptions"));
+            Ok((url.into(), true))
+        }
+    }
+    pub fn validate_asr(&self) -> Result<()> {
+        if !VOICE_HOTKEY_OPTIONS
+            .iter()
+            .any(|(id, _)| *id == self.voice_hotkey.trim())
+        {
+            bail!("不支持的语音输入触发键");
+        }
+        let (endpoint, send_model) = self.asr_endpoint()?;
+        if send_model && self.asr_model.trim().is_empty() {
+            bail!("当前语音识别接口需要填写模型 ID");
+        }
+        if reqwest::Url::parse(&endpoint)?.host_str() == Some("api.openai.com")
+            && !send_model
+            && endpoint.ends_with("/tools/asr")
+        {
+            bail!("OpenAI 语音识别请填写模型 ID（例如 whisper-1），或改用 DeepSeek 服务商");
+        }
+        Ok(())
     }
     pub fn validate(&self) -> Result<()> {
         self.endpoint()?;
@@ -157,6 +237,17 @@ impl Config {
         }
         if !(8..=24).contains(&self.popup_font_size) {
             bail!("弹窗字号应为 8–24 pt");
+        }
+        if self.voice_enabled {
+            if !VOICE_HOTKEY_OPTIONS
+                .iter()
+                .any(|(id, _)| *id == self.voice_hotkey.trim())
+            {
+                bail!("不支持的语音输入触发键");
+            }
+            if !self.asr_use_same_provider {
+                self.asr_endpoint()?;
+            }
         }
         Ok(())
     }
@@ -199,8 +290,28 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     fs::rename(&temp, path).with_context(|| format!("无法替换配置文件 {}", path.display()))?;
     Ok(())
 }
+fn validate_base_url(raw: &str, label: &str) -> Result<reqwest::Url> {
+    let url = reqwest::Url::parse(raw.trim()).with_context(|| format!("{label} 格式不正确"))?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        bail!("{label} 不应包含凭据、查询或锚点");
+    }
+    let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    if url.scheme() != "https" && !(url.scheme() == "http" && local) {
+        bail!("远程 API 必须使用 HTTPS；本机可使用 HTTP");
+    }
+    Ok(url)
+}
+
 pub fn credential() -> Result<keyring::Entry> {
     Ok(keyring::Entry::new("FluentKey", "api-key")?)
+}
+
+pub fn asr_credential() -> Result<keyring::Entry> {
+    Ok(keyring::Entry::new("FluentKey", "asr-api-key")?)
 }
 
 #[cfg(test)]
@@ -244,6 +355,11 @@ mod tests {
             quick_translate_hotkey: "Control+Shift+KeyC".into(),
             popup_font_family: "Segoe UI".into(),
             popup_font_size: 13,
+            voice_enabled: false,
+            voice_hotkey: "RightAlt".into(),
+            asr_use_same_provider: false,
+            asr_base_url: "https://api.deepseek.com/v1".into(),
+            asr_model: "whisper-1".into(),
         };
         latest.save_at(&path).unwrap();
         let (loaded, notice) = Config::load_at(&path).unwrap();
@@ -330,5 +446,52 @@ mod tests {
         assert!(c.endpoint().is_err());
         c.base_url = "https://example.org/v1?key=secret".into();
         assert!(c.endpoint().is_err());
+    }
+    #[test]
+    fn asr_endpoints_support_shared_and_separate_providers() {
+        let mut c = Config {
+            base_url: "https://api.deepseek.com/v1".into(),
+            asr_use_same_provider: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            c.asr_endpoint().unwrap(),
+            ("https://api.deepseek.com/v1/tools/asr".into(), false)
+        );
+        // Reusing a full chat completions URL strips `/chat/completions`.
+        c.base_url = "https://api.deepseek.com/v1/chat/completions".into();
+        assert_eq!(
+            c.asr_endpoint().unwrap(),
+            ("https://api.deepseek.com/v1/tools/asr".into(), false)
+        );
+        // Separate DeepSeek ASR provider.
+        c.base_url = "https://api.openai.com/v1".into();
+        c.asr_use_same_provider = false;
+        c.asr_base_url = "https://api.deepseek.com/v1".into();
+        c.asr_model.clear();
+        assert_eq!(
+            c.asr_endpoint().unwrap(),
+            ("https://api.deepseek.com/v1/tools/asr".into(), false)
+        );
+        // Separate OpenAI-compatible Whisper provider with model.
+        c.asr_base_url = "https://api.openai.com/v1".into();
+        c.asr_model = "whisper-1".into();
+        assert_eq!(
+            c.asr_endpoint().unwrap(),
+            (
+                "https://api.openai.com/v1/audio/transcriptions".into(),
+                true
+            )
+        );
+        // Explicit `/tools/asr` endpoint never sends model.
+        c.asr_base_url = "https://proxy.example/v1/tools/asr/".into();
+        assert_eq!(
+            c.asr_endpoint().unwrap(),
+            ("https://proxy.example/v1/tools/asr".into(), false)
+        );
+        // OpenAI shared without model fails ASR validation with helpful hint.
+        c.asr_use_same_provider = true;
+        c.asr_model.clear();
+        assert!(c.validate_asr().is_err());
     }
 }

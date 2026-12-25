@@ -23,16 +23,34 @@ pub struct Speech {
     status: Arc<Mutex<Status>>,
 }
 impl Speech {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new() -> Self {
+        Self::with_notifier(|| {})
+    }
+    pub fn with_notifier(on_change: impl Fn() + Send + 'static) -> Self {
         let (tx, rx) = mpsc::channel();
         let status = Arc::new(Mutex::new(Status::default()));
         let shared = status.clone();
         thread::spawn(move || unsafe {
             let initialized = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
             let mut voice: Option<ISpVoice> = None;
+            let mut playing = false;
             loop {
-                match rx.recv_timeout(Duration::from_millis(50)) {
-                    Ok(Command::Play(text)) => {
+                // Block indefinitely when idle; poll SAPI completion only while actively playing.
+                let cmd = if playing {
+                    match rx.recv_timeout(Duration::from_millis(50)) {
+                        Ok(cmd) => Some(cmd),
+                        Err(mpsc::RecvTimeoutError::Timeout) => None,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                } else {
+                    match rx.recv() {
+                        Ok(cmd) => Some(cmd),
+                        Err(mpsc::RecvError) => break,
+                    }
+                };
+                match cmd {
+                    Some(Command::Play(text)) => {
                         let result = (|| -> windows::core::Result<()> {
                             if !initialized {
                                 return Err(windows::core::Error::from_win32());
@@ -69,14 +87,16 @@ impl Speech {
                             )?;
                             Ok(())
                         })();
+                        playing = result.is_ok();
                         *shared.lock().unwrap() = Status {
-                            playing: result.is_ok(),
+                            playing,
                             error: result
                                 .err()
                                 .map(|_| "无法朗读，请在 Windows 设置中安装英语语音后重试".into()),
                         };
+                        on_change();
                     }
-                    Ok(Command::Stop) => {
+                    Some(Command::Stop) => {
                         if let Some(v) = &voice {
                             let _ = v.Speak(
                                 PCWSTR::null(),
@@ -84,19 +104,33 @@ impl Speech {
                                 None,
                             );
                         }
-                        *shared.lock().unwrap() = Status::default();
+                        let changed = {
+                            let mut guard = shared.lock().unwrap();
+                            let was_active = guard.playing || guard.error.is_some();
+                            *guard = Status::default();
+                            was_active
+                        };
+                        playing = false;
+                        if changed {
+                            on_change();
+                        }
                     }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    None => {}
                 }
-                if shared.lock().unwrap().playing {
+                if playing {
                     if let Some(v) = &voice {
                         let mut status = SPVOICESTATUS::default();
                         if v.GetStatus(&mut status, std::ptr::null_mut()).is_err()
                             || status.dwRunningState == SPRS_DONE.0 as u32
                         {
+                            playing = false;
                             shared.lock().unwrap().playing = false;
+                            on_change();
                         }
+                    } else {
+                        playing = false;
+                        shared.lock().unwrap().playing = false;
+                        on_change();
                     }
                 }
             }
@@ -136,6 +170,30 @@ impl Drop for Speech {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn idle_worker_exits_cleanly_without_spurious_notifications() {
+        let notifications = Arc::new(AtomicUsize::new(0));
+        let count = notifications.clone();
+        let speech = Speech::with_notifier(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        });
+        let shared = speech.status.clone();
+        thread::sleep(Duration::from_millis(120));
+        assert_eq!(notifications.load(Ordering::SeqCst), 0);
+        drop(speech);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while Arc::strong_count(&shared) > 1 && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            Arc::strong_count(&shared),
+            1,
+            "Idle COM worker must exit promptly on drop"
+        );
+    }
+
     #[test]
     #[ignore = "Uses installed Windows English SAPI voice and briefly plays synthetic test text"]
     fn local_voice_play_stop_and_release() {

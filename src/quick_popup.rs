@@ -6,7 +6,6 @@ use std::{
     ptr::{null, null_mut},
     rc::Rc,
     sync::atomic::{AtomicBool, AtomicIsize, Ordering},
-    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::*,
@@ -32,7 +31,7 @@ const FOOTER_CTRL: i32 = 2009;
 const PIN: usize = 2010;
 
 const EN_CHANGE_CODE: usize = 0x0300;
-const TIMER_UI: usize = 1;
+const TIMER_COPY_RESET: usize = 1;
 const TIMER_DEBOUNCE: usize = 2;
 const DEBOUNCE_MS: u32 = 1500;
 
@@ -146,7 +145,7 @@ struct State {
     footer: HWND,
     status_error: bool,
     ime_composing: bool,
-    copied_at: Option<Instant>,
+    mouse_hook: Option<crate::platform::HookGuard>,
     font: HFONT,
     input_font: HFONT,
     font_family: String,
@@ -175,7 +174,7 @@ impl State {
             footer: null_mut(),
             status_error: false,
             ime_composing: false,
-            copied_at: None,
+            mouse_hook: None,
             font: null_mut(),
             input_font: null_mut(),
             font_family,
@@ -185,6 +184,16 @@ impl State {
     }
     fn px(&self, value: i32) -> i32 {
         (value as f32 * self.scale).round() as i32
+    }
+    fn sync_mouse_hook(&mut self) {
+        let need_hook = !self.pinned && AUTO_CLOSE.load(Ordering::SeqCst);
+        if need_hook {
+            if self.mouse_hook.is_none() {
+                self.mouse_hook = crate::platform::acquire_mouse_hook().ok();
+            }
+        } else {
+            self.mouse_hook = None;
+        }
     }
     unsafe fn font(&mut self, window: HWND) {
         self.scale = GetDpiForWindow(window).max(96) as f32 / 96.;
@@ -723,7 +732,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
             install_edit_subclass(state.input);
             install_output_subclass(state.output);
             EnableWindow(state.copy, 0);
-            SetTimer(window, TIMER_UI, 100, None);
+            state.sync_mouse_hook();
             state.font(window);
             let theme = wide("DarkMode_Explorer");
             for control in [
@@ -768,24 +777,20 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
             0
         }
         WM_TIMER => {
-            let Ok(mut state) = cell.try_borrow_mut() else {
-                return 0;
-            };
             if w == TIMER_DEBOUNCE {
                 KillTimer(window, TIMER_DEBOUNCE);
-                if state.ime_composing {
+                let composing = cell.try_borrow().map_or(true, |s| s.ime_composing);
+                if composing {
                     return 0;
                 }
-                drop(state);
                 trigger_translation(window, cell, false);
                 return 0;
             }
-            if state
-                .copied_at
-                .is_some_and(|t| t.elapsed() >= Duration::from_millis(1500))
-            {
-                state.copied_at = None;
-                SetWindowTextW(state.copy, wide("复制译文").as_ptr());
+            if w == TIMER_COPY_RESET {
+                KillTimer(window, TIMER_COPY_RESET);
+                if let Ok(state) = cell.try_borrow() {
+                    SetWindowTextW(state.copy, wide("复制译文").as_ptr());
+                }
             }
             0
         }
@@ -878,6 +883,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
             match id {
                 PIN => {
                     state.pinned = !state.pinned;
+                    state.sync_mouse_hook();
                     let pinned = state.pinned;
                     let (pin_hwnd, footer_hwnd) = (state.pin, state.footer);
                     drop(state);
@@ -920,7 +926,9 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
                     let copied =
                         crate::platform::copy_markdown_to_clipboard(&state.output_text).is_ok();
                     if copied {
-                        state.copied_at = Some(Instant::now());
+                        SetTimer(window, TIMER_COPY_RESET, 1500, None);
+                    } else {
+                        KillTimer(window, TIMER_COPY_RESET);
                     }
                     SetWindowTextW(
                         state.copy,
@@ -972,6 +980,13 @@ impl QuickTranslatePopup {
     }
     pub fn set_auto_close(&mut self, enabled: bool) {
         AUTO_CLOSE.store(enabled, Ordering::SeqCst);
+        if self.current() {
+            unsafe {
+                let cell =
+                    &*(GetWindowLongPtrW(self.window, GWLP_USERDATA) as *const RefCell<State>);
+                cell.borrow_mut().sync_mouse_hook();
+            }
+        }
     }
     pub fn set_font(&mut self, family: &str, size: u32) {
         self.font_family = if family.trim().is_empty() {

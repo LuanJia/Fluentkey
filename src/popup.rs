@@ -5,7 +5,6 @@ use std::{
     mem::{size_of, zeroed},
     ptr::{null, null_mut},
     sync::atomic::{AtomicBool, AtomicIsize, Ordering},
-    time::{Duration, Instant},
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::{
@@ -26,8 +25,10 @@ const SPEAK: usize = 1004;
 const STATUS_CTRL: i32 = 1005;
 const FOOTER_CTRL: i32 = 1006;
 const PIN: usize = 1007;
+const TIMER_COPY_RESET: usize = 1;
 const UPDATE_SCROLLBAR: u32 = WM_APP + 31;
 const OUTSIDE_CLICK: u32 = WM_APP + 32;
+const SPEECH_UPDATE: u32 = WM_APP + 33;
 static ACTIVE_WINDOW: AtomicIsize = AtomicIsize::new(0);
 static AUTO_CLOSE: AtomicBool = AtomicBool::new(true);
 fn wide(text: &str) -> Vec<u16> {
@@ -116,7 +117,7 @@ struct State {
     last_playing: bool,
     status_error: bool,
     last_speech_error: Option<String>,
-    copied_at: Option<Instant>,
+    mouse_hook: Option<crate::platform::HookGuard>,
     footer: HWND,
     font: HFONT,
     font_family: String,
@@ -142,7 +143,7 @@ impl State {
             last_playing: false,
             status_error: false,
             last_speech_error: None,
-            copied_at: None,
+            mouse_hook: None,
             footer: null_mut(),
             font: null_mut(),
             font_family,
@@ -152,6 +153,43 @@ impl State {
     }
     fn px(&self, value: i32) -> i32 {
         (value as f32 * self.scale).round() as i32
+    }
+    fn sync_mouse_hook(&mut self) {
+        let need_hook = !self.pinned && AUTO_CLOSE.load(Ordering::SeqCst);
+        if need_hook {
+            if self.mouse_hook.is_none() {
+                self.mouse_hook = crate::platform::acquire_mouse_hook().ok();
+            }
+        } else {
+            self.mouse_hook = None;
+        }
+    }
+    unsafe fn sync_speech_ui(&mut self, window: HWND) {
+        let Some(speech) = &self.speech else {
+            return;
+        };
+        let status = speech.status();
+        if status.playing != self.last_playing {
+            self.last_playing = status.playing;
+            SetWindowTextW(
+                self.speak,
+                wide(if status.playing {
+                    "■ 停止"
+                } else {
+                    "🔊 朗读英文"
+                })
+                .as_ptr(),
+            );
+        }
+        if status.error != self.last_speech_error {
+            self.last_speech_error = status.error.clone();
+            if let Some(error) = status.error {
+                self.status_error = true;
+                SetWindowTextW(self.status, wide(&error).as_ptr());
+                ShowWindow(self.status, SW_SHOWNOACTIVATE);
+                self.layout(window);
+            }
+        }
     }
     unsafe fn font(&mut self, window: HWND) {
         self.scale = GetDpiForWindow(window).max(96) as f32 / 96.;
@@ -410,7 +448,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
             state.close = child(window, "BUTTON", "关闭", WS_TABSTOP, CLOSE);
             state.speak = child(window, "BUTTON", "🔊 朗读英文", WS_TABSTOP, SPEAK);
             EnableWindow(state.speak, 0);
-            SetTimer(window, 1, 100, None);
+            state.sync_mouse_hook();
             let hint = footer_hint(state.pinned, AUTO_CLOSE.load(Ordering::SeqCst));
             state.footer = child(window, "STATIC", hint, 0, FOOTER_CTRL as usize);
             if [
@@ -463,39 +501,17 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
             }
             0
         }
-        WM_TIMER => {
-            let Ok(mut state) = cell.try_borrow_mut() else {
-                return 0;
-            };
-            if state
-                .copied_at
-                .is_some_and(|t| t.elapsed() >= Duration::from_millis(1500))
-            {
-                state.copied_at = None;
-                SetWindowTextW(state.copy, wide("复制译文").as_ptr());
+        SPEECH_UPDATE => {
+            if let Ok(mut state) = cell.try_borrow_mut() {
+                state.sync_speech_ui(window);
             }
-            if let Some(speech) = &state.speech {
-                let status = speech.status();
-                if status.playing != state.last_playing {
-                    state.last_playing = status.playing;
-                    SetWindowTextW(
-                        state.speak,
-                        wide(if status.playing {
-                            "■ 停止"
-                        } else {
-                            "🔊 朗读英文"
-                        })
-                        .as_ptr(),
-                    );
-                }
-                if status.error != state.last_speech_error {
-                    state.last_speech_error = status.error.clone();
-                    if let Some(error) = status.error {
-                        state.status_error = true;
-                        SetWindowTextW(state.status, wide(&error).as_ptr());
-                        ShowWindow(state.status, SW_SHOWNOACTIVATE);
-                        state.layout(window);
-                    }
+            0
+        }
+        WM_TIMER => {
+            if w == TIMER_COPY_RESET {
+                KillTimer(window, TIMER_COPY_RESET);
+                if let Ok(state) = cell.try_borrow() {
+                    SetWindowTextW(state.copy, wide("复制译文").as_ptr());
                 }
             }
             0
@@ -542,6 +558,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
             match w & 0xffff {
                 PIN => {
                     state.pinned = !state.pinned;
+                    state.sync_mouse_hook();
                     let pinned = state.pinned;
                     let (pin_hwnd, footer_hwnd) = (state.pin, state.footer);
                     drop(state);
@@ -562,17 +579,25 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
                 }
                 SPEAK if !state.source.is_empty() => {
                     let source = state.source.clone();
-                    let speech = state.speech.get_or_insert_with(crate::speech::Speech::new);
+                    let hwnd_raw = window as isize;
+                    let speech = state.speech.get_or_insert_with(|| {
+                        crate::speech::Speech::with_notifier(move || unsafe {
+                            PostMessageW(hwnd_raw as HWND, SPEECH_UPDATE, 0, 0);
+                        })
+                    });
                     if speech.status().playing {
                         speech.stop();
                     } else {
                         speech.play(&source);
                     }
+                    state.sync_speech_ui(window);
                 }
                 COPY if !state.text.is_empty() => {
                     let copied = crate::platform::copy_markdown_to_clipboard(&state.text).is_ok();
                     if copied {
-                        state.copied_at = Some(Instant::now());
+                        SetTimer(window, TIMER_COPY_RESET, 1500, None);
+                    } else {
+                        KillTimer(window, TIMER_COPY_RESET);
                     }
                     SetWindowTextW(
                         state.copy,
@@ -627,7 +652,8 @@ impl TranslationPopup {
                 let cell =
                     &*(GetWindowLongPtrW(self.window, GWLP_USERDATA) as *const RefCell<State>);
                 let (footer, pinned) = {
-                    let s = cell.borrow();
+                    let mut s = cell.borrow_mut();
+                    s.sync_mouse_hook();
                     (s.footer, s.pinned)
                 };
                 SetWindowTextW(footer, wide(footer_hint(pinned, enabled)).as_ptr());

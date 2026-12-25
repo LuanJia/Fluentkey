@@ -1,21 +1,224 @@
 //! All injected keys are paired, and no Enter key is ever sent.
 use anyhow::{bail, ensure, Context, Result};
 use std::{
+    cell::RefCell,
     mem::{size_of, zeroed},
     ptr::null_mut,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Condvar, Mutex, OnceLock,
+    },
     thread,
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::*,
     System::{DataExchange::*, Memory::*},
-    UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    UI::{
+        HiDpi::{
+            SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE,
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        },
+        Input::{
+            GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE,
+            RAWINPUTHEADER, RIDEV_INPUTSINK, RIDEV_REMOVE, RID_INPUT, RIM_TYPEKEYBOARD,
+        },
+        Input::KeyboardAndMouse::*,
+        WindowsAndMessaging::*,
+    },
 };
 
 const WAKE_MESSAGE: u32 = WM_APP + 55;
+const DRAIN_RETRY_TIMER: usize = 1;
+const HOOK_SYNC_MESSAGE: u32 = WM_APP + 56;
 #[cfg(test)]
 static TEST_WAKE_COUNT: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoiceKey {
+    RightCtrl,
+    RightAlt,
+    RightShift,
+    CapsLock,
+    F8,
+    F9,
+    F10,
+    F11,
+    F12,
+}
+
+impl VoiceKey {
+    pub fn from_config(name: &str) -> Option<Self> {
+        match name.trim() {
+            "RightCtrl" => Some(Self::RightCtrl),
+            "RightAlt" => Some(Self::RightAlt),
+            "RightShift" => Some(Self::RightShift),
+            "CapsLock" => Some(Self::CapsLock),
+            "F8" => Some(Self::F8),
+            "F9" => Some(Self::F9),
+            "F10" => Some(Self::F10),
+            "F11" => Some(Self::F11),
+            "F12" => Some(Self::F12),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VoiceRawEvent {
+    Down,
+    Up { cancelled: bool },
+    Cancel,
+}
+
+#[derive(Default)]
+struct VoiceRawState {
+    key: Option<VoiceKey>,
+    registered: bool,
+    held: bool,
+    chord_tainted: bool,
+}
+
+fn matches_voice_key(key: VoiceKey, vkey: u16, make_code: u16, is_e0: bool) -> bool {
+    match key {
+        VoiceKey::RightCtrl => vkey == VK_CONTROL && is_e0,
+        VoiceKey::RightAlt => vkey == VK_MENU && is_e0,
+        VoiceKey::RightShift => vkey == VK_SHIFT && make_code == 0x36,
+        VoiceKey::CapsLock => vkey == VK_CAPITAL,
+        VoiceKey::F8 => vkey == VK_F8,
+        VoiceKey::F9 => vkey == VK_F9,
+        VoiceKey::F10 => vkey == VK_F10,
+        VoiceKey::F11 => vkey == VK_F11,
+        VoiceKey::F12 => vkey == VK_F12,
+    }
+}
+
+impl VoiceRawState {
+    fn process_key(
+        &mut self,
+        vkey: u16,
+        make_code: u16,
+        flags: u16,
+        is_injected: bool,
+    ) -> Option<VoiceRawEvent> {
+        if is_injected || vkey == 0xFF {
+            return None;
+        }
+        let key = self.key?;
+        let is_up = (flags as u32 & RI_KEY_BREAK) != 0;
+        let is_e0 = (flags as u32 & RI_KEY_E0) != 0;
+
+        if matches_voice_key(key, vkey, make_code, is_e0) {
+            if !is_up {
+                if !self.held {
+                    self.held = true;
+                    self.chord_tainted = false;
+                    return Some(VoiceRawEvent::Down);
+                }
+                return None;
+            } else if self.held {
+                self.held = false;
+                let cancelled = self.chord_tainted;
+                self.chord_tainted = false;
+                return Some(VoiceRawEvent::Up { cancelled });
+            }
+            return None;
+        }
+
+        if !is_up {
+            if vkey == VK_ESCAPE {
+                if self.held {
+                    self.chord_tainted = true;
+                }
+                return Some(VoiceRawEvent::Cancel);
+            }
+            if self.held && !self.chord_tainted {
+                // Another key pressed while holding the voice trigger (e.g. RightCtrl+C):
+                // cancel voice input immediately so regular modifier chords keep working.
+                self.chord_tainted = true;
+                return Some(VoiceRawEvent::Cancel);
+            }
+        }
+        None
+    }
+}
+
+thread_local! {
+    static VOICE_RAW: RefCell<VoiceRawState> = RefCell::new(VoiceRawState::default());
+}
+
+/// Enable or disable background Raw Input keyboard notifications on the dispatch window.
+/// Unlike `WH_KEYBOARD_LL`, `RIDEV_INPUTSINK` adds no global hook latency and stays at 0% idle CPU.
+pub fn configure_voice_hotkey(window: isize, key: Option<VoiceKey>) -> Result<()> {
+    VOICE_RAW.with(|cell| {
+        let mut state = cell.borrow_mut();
+        let want_registered = key.is_some();
+        if want_registered && !state.registered {
+            let device = RAWINPUTDEVICE {
+                usUsagePage: 0x01,
+                usUsage: 0x06,
+                dwFlags: RIDEV_INPUTSINK,
+                hwndTarget: window as HWND,
+            };
+            let ok = unsafe {
+                RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32)
+            };
+            ensure!(ok != 0, "无法注册语音输入快捷键监听");
+            state.registered = true;
+        } else if !want_registered && state.registered {
+            let device = RAWINPUTDEVICE {
+                usUsagePage: 0x01,
+                usUsage: 0x06,
+                dwFlags: RIDEV_REMOVE,
+                hwndTarget: null_mut(),
+            };
+            unsafe {
+                RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32);
+            }
+            state.registered = false;
+        }
+        state.key = key;
+        state.held = false;
+        state.chord_tainted = false;
+        Ok(())
+    })
+}
+
+unsafe fn handle_raw_input(hrawinput: HRAWINPUT) {
+    let mut raw: RAWINPUT = zeroed();
+    let mut size = size_of::<RAWINPUT>() as u32;
+    let res = GetRawInputData(
+        hrawinput,
+        RID_INPUT,
+        &mut raw as *mut RAWINPUT as *mut std::ffi::c_void,
+        &mut size,
+        size_of::<RAWINPUTHEADER>() as u32,
+    );
+    if res == u32::MAX || raw.header.dwType != RIM_TYPEKEYBOARD {
+        return;
+    }
+    let kb = raw.data.keyboard;
+    let is_injected = raw.header.hDevice.is_null();
+    let event = VOICE_RAW.with(|cell| {
+        cell.borrow_mut()
+            .process_key(kb.VKey, kb.MakeCode, kb.Flags, is_injected)
+    });
+    if let Some(event) = event {
+        match event {
+            VoiceRawEvent::Down => {
+                let target = Target::current_for_voice().map_err(|e| e.to_string());
+                crate::post_action(crate::Action::VoiceKeyDown(target));
+            }
+            VoiceRawEvent::Up { cancelled } => {
+                crate::post_action(crate::Action::VoiceKeyUp { cancelled });
+            }
+            VoiceRawEvent::Cancel => {
+                crate::post_action(crate::Action::VoiceCancel);
+            }
+        }
+    }
+}
+
 unsafe extern "system" fn dispatch_proc(
     window: HWND,
     message: u32,
@@ -28,72 +231,333 @@ unsafe extern "system" fn dispatch_proc(
         crate::drain_actions();
         return 0;
     }
+    if message == WM_TIMER && w == DRAIN_RETRY_TIMER {
+        KillTimer(window, DRAIN_RETRY_TIMER);
+        crate::drain_actions();
+        return 0;
+    }
+    if message == WM_INPUT {
+        handle_raw_input(l as HRAWINPUT);
+        return 0;
+    }
     DefWindowProcW(window, message, w, l)
 }
 
 // Tag all our injected keys. Copy/paste must not invalidate their own target.
 const INPUT_TAG: usize = 0x464B4559;
 static USER_REVISION: AtomicU64 = AtomicU64::new(0);
-pub struct ActivityMonitor {
-    thread_id: u32,
-    worker: Option<thread::JoinHandle<()>>,
+
+#[derive(Default)]
+struct HookSyncState {
+    desired_keyboard: bool,
+    desired_mouse: bool,
+    target_gen: u64,
+    applied_gen: u64,
+    last_error: Option<&'static str>,
 }
-impl ActivityMonitor {
-    pub fn new() -> Result<Self> {
-        let (ready, started) = std::sync::mpsc::sync_channel(1);
-        let worker = thread::Builder::new()
-            .name("fluentkey-input".into())
-            .spawn(move || unsafe {
-                let mut msg: MSG = zeroed();
-                // Create the message queue before exposing the thread ID.
-                PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE);
-                let module =
-                    windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null());
-                let keyboard =
-                    SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_activity), module, 0);
-                if keyboard.is_null() {
-                    let _ = ready.send(Err("无法安装键盘活动检测"));
-                    return;
-                }
-                let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_activity), module, 0);
-                if mouse.is_null() {
-                    UnhookWindowsHookEx(keyboard);
-                    let _ = ready.send(Err("无法安装鼠标活动检测"));
-                    return;
-                }
-                if ready
-                    .send(Ok(
-                        windows_sys::Win32::System::Threading::GetCurrentThreadId(),
-                    ))
-                    .is_ok()
-                {
-                    // Low-level callbacks are delivered by the thread's message pump.
-                    while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {}
-                }
-                UnhookWindowsHookEx(mouse);
-                UnhookWindowsHookEx(keyboard);
-            })
-            .context("无法启动输入监听线程")?;
-        let thread_id = started
-            .recv()
-            .context("输入监听线程提前退出")?
-            .map_err(anyhow::Error::msg)?;
-        Ok(Self {
-            thread_id,
-            worker: Some(worker),
-        })
+
+struct HookWorker {
+    thread_id: u32,
+    handle: thread::JoinHandle<()>,
+    sync: Arc<(Mutex<HookSyncState>, Condvar)>,
+}
+
+#[derive(Default)]
+struct HookManager {
+    keyboard_refs: usize,
+    mouse_refs: usize,
+    worker: Option<HookWorker>,
+}
+
+fn hook_manager() -> &'static Mutex<HookManager> {
+    static MANAGER: OnceLock<Mutex<HookManager>> = OnceLock::new();
+    MANAGER.get_or_init(|| Mutex::new(HookManager::default()))
+}
+
+unsafe fn sync_hook_handles(
+    module: HMODULE,
+    keyboard: &mut HHOOK,
+    mouse: &mut HHOOK,
+    want_keyboard: bool,
+    want_mouse: bool,
+) -> std::result::Result<(), &'static str> {
+    if !want_keyboard && !keyboard.is_null() {
+        UnhookWindowsHookEx(*keyboard);
+        *keyboard = null_mut();
     }
-    pub fn stop(&mut self) {
-        if let Some(worker) = self.worker.take() {
-            if unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0) } != 0 {
-                let _ = worker.join();
+    if !want_mouse && !mouse.is_null() {
+        UnhookWindowsHookEx(*mouse);
+        *mouse = null_mut();
+    }
+    if want_keyboard && keyboard.is_null() {
+        let handle = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_activity), module, 0);
+        if handle.is_null() {
+            return Err("无法安装键盘活动检测");
+        }
+        *keyboard = handle;
+    }
+    if want_mouse && mouse.is_null() {
+        let handle = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_activity), module, 0);
+        if handle.is_null() {
+            return Err("无法安装鼠标活动检测");
+        }
+        *mouse = handle;
+    }
+    Ok(())
+}
+
+fn spawn_hook_worker(want_keyboard: bool, want_mouse: bool) -> Result<HookWorker> {
+    let sync = Arc::new((
+        Mutex::new(HookSyncState {
+            desired_keyboard: want_keyboard,
+            desired_mouse: want_mouse,
+            target_gen: 1,
+            applied_gen: 0,
+            last_error: None,
+        }),
+        Condvar::new(),
+    ));
+    let worker_sync = sync.clone();
+    let (ready, started) = std::sync::mpsc::sync_channel(1);
+    let handle = thread::Builder::new()
+        .name("fluentkey-input".into())
+        .spawn(move || unsafe {
+            let mut msg: MSG = zeroed();
+            // Create the message queue before exposing the thread ID.
+            PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE);
+            let module =
+                windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null());
+            let mut keyboard: HHOOK = null_mut();
+            let mut mouse: HHOOK = null_mut();
+
+            let initial = sync_hook_handles(
+                module,
+                &mut keyboard,
+                &mut mouse,
+                want_keyboard,
+                want_mouse,
+            );
+            if let Err(err) = initial {
+                if !mouse.is_null() {
+                    UnhookWindowsHookEx(mouse);
+                }
+                if !keyboard.is_null() {
+                    UnhookWindowsHookEx(keyboard);
+                }
+                let _ = ready.send(Err(err));
+                return;
             }
+            {
+                let (lock, cv) = &*worker_sync;
+                let mut state = lock.lock().unwrap();
+                state.applied_gen = state.target_gen;
+                cv.notify_all();
+            }
+            let tid = windows_sys::Win32::System::Threading::GetCurrentThreadId();
+            if ready.send(Ok(tid)).is_ok() {
+                // Low-level callbacks are delivered by the thread's message pump.
+                while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                    if msg.message == HOOK_SYNC_MESSAGE {
+                        let (want_kb, want_ms, gen) = {
+                            let state = worker_sync.0.lock().unwrap();
+                            (state.desired_keyboard, state.desired_mouse, state.target_gen)
+                        };
+                        let res = sync_hook_handles(
+                            module,
+                            &mut keyboard,
+                            &mut mouse,
+                            want_kb,
+                            want_ms,
+                        );
+                        let (lock, cv) = &*worker_sync;
+                        let mut state = lock.lock().unwrap();
+                        state.last_error = res.err();
+                        state.applied_gen = gen;
+                        cv.notify_all();
+                    }
+                }
+            }
+            if !mouse.is_null() {
+                UnhookWindowsHookEx(mouse);
+            }
+            if !keyboard.is_null() {
+                UnhookWindowsHookEx(keyboard);
+            }
+        })
+        .context("无法启动输入监听线程")?;
+    let thread_id = match started
+        .recv()
+        .context("输入监听线程提前退出")?
+    {
+        Ok(tid) => tid,
+        Err(err) => {
+            let _ = handle.join();
+            return Err(anyhow::Error::msg(err));
+        }
+    };
+    Ok(HookWorker {
+        thread_id,
+        handle,
+        sync,
+    })
+}
+
+/// Ref-counted lease for Windows low-level input hooks (`WH_KEYBOARD_LL` / `WH_MOUSE_LL`).
+/// When no lease is held, all hooks are unhooked and the listener thread exits completely.
+pub struct HookGuard {
+    keyboard: bool,
+    mouse: bool,
+}
+
+fn acquire_hooks(keyboard: bool, mouse: bool) -> Result<HookGuard> {
+    let mut mgr = hook_manager().lock().unwrap();
+    if keyboard {
+        mgr.keyboard_refs += 1;
+    }
+    if mouse {
+        mgr.mouse_refs += 1;
+    }
+    let want_kb = mgr.keyboard_refs > 0;
+    let want_ms = mgr.mouse_refs > 0;
+
+    let result: Result<()> = if let Some(worker) = mgr.worker.as_ref() {
+        let (lock, cv) = &*worker.sync;
+        let target_gen = {
+            let mut state = lock.lock().unwrap();
+            if state.desired_keyboard == want_kb && state.desired_mouse == want_ms {
+                None
+            } else {
+                state.desired_keyboard = want_kb;
+                state.desired_mouse = want_ms;
+                state.target_gen += 1;
+                state.last_error = None;
+                Some(state.target_gen)
+            }
+        };
+        if let Some(gen) = target_gen {
+            unsafe {
+                PostThreadMessageW(worker.thread_id, HOOK_SYNC_MESSAGE, 0, 0);
+            }
+            let mut state = lock.lock().unwrap();
+            while state.applied_gen < gen {
+                state = cv.wait(state).unwrap();
+            }
+            match state.last_error {
+                Some(err) => Err(anyhow::Error::msg(err)),
+                None => Ok(()),
+            }
+        } else {
+            Ok(())
+        }
+    } else {
+        match spawn_hook_worker(want_kb, want_ms) {
+            Ok(worker) => {
+                mgr.worker = Some(worker);
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    };
+
+    if let Err(err) = result {
+        if keyboard {
+            mgr.keyboard_refs -= 1;
+        }
+        if mouse {
+            mgr.mouse_refs -= 1;
+        }
+        let still_kb = mgr.keyboard_refs > 0;
+        let still_ms = mgr.mouse_refs > 0;
+        if !still_kb && !still_ms {
+            let worker = mgr.worker.take();
+            drop(mgr);
+            stop_hook_worker(worker);
+        } else if let Some(worker) = mgr.worker.as_ref() {
+            let mut state = worker.sync.0.lock().unwrap();
+            state.desired_keyboard = still_kb;
+            state.desired_mouse = still_ms;
+            state.target_gen += 1;
+            unsafe {
+                PostThreadMessageW(worker.thread_id, HOOK_SYNC_MESSAGE, 0, 0);
+            }
+        }
+        return Err(err);
+    }
+
+    Ok(HookGuard { keyboard, mouse })
+}
+
+fn stop_hook_worker(worker: Option<HookWorker>) {
+    if let Some(worker) = worker {
+        let current_tid =
+            unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        if unsafe { PostThreadMessageW(worker.thread_id, WM_QUIT, 0, 0) } != 0
+            && current_tid != worker.thread_id
+        {
+            let _ = worker.handle.join();
         }
     }
 }
-impl Drop for ActivityMonitor {
+
+impl Drop for HookGuard {
     fn drop(&mut self) {
-        self.stop();
+        let worker_to_stop = {
+            let mut mgr = hook_manager().lock().unwrap();
+            if self.keyboard {
+                mgr.keyboard_refs = mgr.keyboard_refs.saturating_sub(1);
+            }
+            if self.mouse {
+                mgr.mouse_refs = mgr.mouse_refs.saturating_sub(1);
+            }
+            let want_kb = mgr.keyboard_refs > 0;
+            let want_ms = mgr.mouse_refs > 0;
+            if !want_kb && !want_ms {
+                mgr.worker.take()
+            } else {
+                if let Some(worker) = mgr.worker.as_ref() {
+                    let mut state = worker.sync.0.lock().unwrap();
+                    if state.desired_keyboard != want_kb || state.desired_mouse != want_ms {
+                        state.desired_keyboard = want_kb;
+                        state.desired_mouse = want_ms;
+                        state.target_gen += 1;
+                        unsafe {
+                            PostThreadMessageW(worker.thread_id, HOOK_SYNC_MESSAGE, 0, 0);
+                        }
+                    }
+                }
+                None
+            }
+        };
+        stop_hook_worker(worker_to_stop);
+    }
+}
+
+/// Acquire both keyboard and mouse hooks while capturing/replacing text.
+pub fn acquire_input_hooks() -> Result<HookGuard> {
+    acquire_hooks(true, true)
+}
+
+/// Acquire only the mouse hook while an auto-closing popup is open.
+pub fn acquire_mouse_hook() -> Result<HookGuard> {
+    acquire_hooks(false, true)
+}
+
+#[cfg(test)]
+pub fn active_hook_counts() -> (usize, usize, bool) {
+    let mgr = hook_manager().lock().unwrap();
+    (mgr.keyboard_refs, mgr.mouse_refs, mgr.worker.is_some())
+}
+
+#[cfg(test)]
+pub struct ActivityMonitor {
+    _guard: Option<HookGuard>,
+}
+#[cfg(test)]
+impl ActivityMonitor {
+    pub fn new() -> Result<Self> {
+        Ok(Self {
+            _guard: Some(acquire_input_hooks()?),
+        })
     }
 }
 unsafe extern "system" fn keyboard_activity(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -163,6 +627,37 @@ pub fn wake(window: isize) {
         PostMessageW(window as HWND, WAKE_MESSAGE, 0, 0);
     }
 }
+pub fn schedule_drain_retry(window: isize) {
+    unsafe {
+        SetTimer(window as HWND, DRAIN_RETRY_TIMER, 20, None);
+    }
+}
+pub fn cancel_drain_retry(window: isize) {
+    unsafe {
+        KillTimer(window as HWND, DRAIN_RETRY_TIMER);
+    }
+}
+pub fn enable_dpi_awareness() {
+    unsafe {
+        if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == 0 {
+            SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE);
+        }
+    }
+}
+pub fn run_message_loop() {
+    unsafe {
+        let mut msg: MSG = zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+pub fn quit_message_loop() {
+    unsafe {
+        PostQuitMessage(0);
+    }
+}
 pub fn show_settings() {
     let title: Vec<u16> = "FluentKey · 随手写，自然说\0".encode_utf16().collect();
     unsafe {
@@ -173,7 +668,11 @@ pub fn show_settings() {
         let mut pid = 0;
         GetWindowThreadProcessId(window, &mut pid);
         if pid == windows_sys::Win32::System::Threading::GetCurrentProcessId() {
-            ShowWindow(window, SW_SHOW);
+            if IsIconic(window) != 0 {
+                ShowWindow(window, SW_RESTORE);
+            } else {
+                ShowWindow(window, SW_SHOW);
+            }
             SetForegroundWindow(window);
         }
     }
@@ -215,6 +714,25 @@ impl Target {
             let name = String::from_utf16_lossy(&class[..len as usize]).to_lowercase();
             if name.contains("edit") && GetWindowLongW(focus as HWND, GWL_STYLE) & 0x20 != 0 {
                 bail!("密码输入框不支持改写");
+            }
+        }
+        Ok(Self {
+            window,
+            focus,
+            revision: USER_REVISION.load(Ordering::SeqCst),
+        })
+    }
+    /// Snapshot the foreground window for voice input (also allows dictating into
+    /// FluentKey's own Quick Translate popup, while still rejecting password boxes).
+    pub fn current_for_voice() -> Result<Self> {
+        let (window, focus) = focus();
+        ensure!(window != 0, "无法识别目标窗口");
+        let mut class = [0u16; 64];
+        unsafe {
+            let len = GetClassNameW(focus as HWND, class.as_mut_ptr(), class.len() as i32);
+            let name = String::from_utf16_lossy(&class[..len as usize]).to_lowercase();
+            if name.contains("edit") && GetWindowLongW(focus as HWND, GWL_STYLE) & 0x20 != 0 {
+                bail!("密码输入框不支持语音输入");
             }
         }
         Ok(Self {
@@ -848,6 +1366,31 @@ pub fn paste(target: Target, original: &str, text: &str, cancel: &AtomicBool) ->
     Ok(())
 }
 
+/// Insert transcribed voice text at the current caret position via clipboard + Ctrl+V,
+/// restoring the user's previous clipboard contents afterward. Never sends Ctrl+A.
+pub fn insert_text(target: Target, text: &str, cancel: &AtomicBool) -> Result<()> {
+    wait_release()?;
+    ensure!(!cancel.load(Ordering::SeqCst), "已取消语音输入");
+    ensure!(
+        target.same_focus(),
+        "焦点已改变，未自动输入（可在“语音输入”页复制识别结果）"
+    );
+    let mut snapshot = Snapshot::take()?;
+    let mut clipboard = arboard::Clipboard::new()?;
+    clipboard.set_text(text.to_owned())?;
+    snapshot.claim();
+    ensure!(!cancel.load(Ordering::SeqCst), "已取消语音输入");
+    ensure!(
+        target.same_focus(),
+        "焦点已改变，未自动输入（可在“语音输入”页复制识别结果）"
+    );
+    keys(0x56)?;
+    // Give Chromium/Electron/modern editors time to read clipboard before restoring.
+    thread::sleep(Duration::from_millis(140));
+    snapshot.restore().context("已发送粘贴，但剪贴板恢复失败")?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1126,5 +1669,72 @@ mod tests {
         let fonts = installed_fonts();
         assert!(!fonts.is_empty());
         assert!(fonts.iter().all(|f| !f.is_empty() && !f.starts_with('@')));
+    }
+    #[test]
+    fn hooks_are_installed_on_demand_and_released_when_idle() {
+        assert_eq!(active_hook_counts(), (0, 0, false));
+        let mouse = acquire_mouse_hook().unwrap();
+        assert_eq!(active_hook_counts(), (0, 1, true));
+        {
+            let input = acquire_input_hooks().unwrap();
+            assert_eq!(active_hook_counts(), (1, 2, true));
+            drop(input);
+        }
+        assert_eq!(active_hook_counts(), (0, 1, true));
+        drop(mouse);
+        assert_eq!(active_hook_counts(), (0, 0, false));
+    }
+    #[test]
+    fn voice_raw_input_distinguishes_right_ctrl_ignores_repeats_and_cancels_chords() {
+        let mut state = VoiceRawState {
+            key: Some(VoiceKey::RightCtrl),
+            ..Default::default()
+        };
+        // Left Ctrl (no RI_KEY_E0) must never trigger RightCtrl voice input.
+        assert_eq!(state.process_key(VK_CONTROL, 0x1D, 0, false), None);
+        // Injected Right Ctrl must be ignored.
+        assert_eq!(
+            state.process_key(VK_CONTROL, 0x1D, RI_KEY_E0 as u16, true),
+            None
+        );
+        // Physical Right Ctrl press starts recording; repeats are ignored.
+        assert_eq!(
+            state.process_key(VK_CONTROL, 0x1D, RI_KEY_E0 as u16, false),
+            Some(VoiceRawEvent::Down)
+        );
+        assert_eq!(
+            state.process_key(VK_CONTROL, 0x1D, RI_KEY_E0 as u16, false),
+            None
+        );
+        // Normal release finishes recording without cancellation.
+        assert_eq!(
+            state.process_key(VK_CONTROL, 0x1D, (RI_KEY_E0 | RI_KEY_BREAK) as u16, false),
+            Some(VoiceRawEvent::Up { cancelled: false })
+        );
+        // Holding Right Ctrl and pressing 'C' cancels immediately and marks release cancelled.
+        assert_eq!(
+            state.process_key(VK_CONTROL, 0x1D, RI_KEY_E0 as u16, false),
+            Some(VoiceRawEvent::Down)
+        );
+        assert_eq!(
+            state.process_key(0x43, 0x2E, 0, false),
+            Some(VoiceRawEvent::Cancel)
+        );
+        assert_eq!(
+            state.process_key(VK_CONTROL, 0x1D, (RI_KEY_E0 | RI_KEY_BREAK) as u16, false),
+            Some(VoiceRawEvent::Up { cancelled: true })
+        );
+        // Pressing Escape emits Cancel even if key is not held (cancels active transcription).
+        assert_eq!(
+            state.process_key(VK_ESCAPE, 0x01, 0, false),
+            Some(VoiceRawEvent::Cancel)
+        );
+        // Right Shift uses MakeCode 0x36 while Left Shift uses 0x2A.
+        state.key = Some(VoiceKey::RightShift);
+        assert_eq!(state.process_key(VK_SHIFT, 0x2A, 0, false), None);
+        assert_eq!(
+            state.process_key(VK_SHIFT, 0x36, 0, false),
+            Some(VoiceRawEvent::Down)
+        );
     }
 }
